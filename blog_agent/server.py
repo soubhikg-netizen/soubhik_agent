@@ -1,4 +1,4 @@
-"""Threaded HTTP server exposing the Blog Agent REST API, SSE streams, and static UI."""
+"""Threaded HTTP server exposing the Google ADK Blog Agent REST API, SSE streams, and static UI."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
-from pathlib import Path
 import queue
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+import google.adk as adk
 
 from blog_agent.config import AppConfig
 from blog_agent.llm import LLMError
@@ -48,7 +49,6 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Clean concise server logging without exposing sensitive headers/bodies
         return
 
     # ------------------------------------------------------------------
@@ -115,6 +115,15 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     # HTTP method dispatch
     # ------------------------------------------------------------------
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html", "/api/health") or parsed.path.startswith("/static/"):
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -130,8 +139,12 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
             cfg = self.server.config
             self._send_json({
                 "status": "ok",
+                "framework": "google-adk",
+                "adk_version": getattr(adk, "__version__", "unknown"),
+                "google_search_tool": True,
                 "default_provider": cfg.default_provider,
                 "gemini_model": cfg.gemini_model,
+                "use_vertex_ai": cfg.use_vertex_ai,
                 "openai_model": cfg.openai_model,
                 "openai_base_url": cfg.openai_base_url,
                 "has_gemini_key": bool(cfg.gemini_api_key),
@@ -209,14 +222,7 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json("'topic' is required.")
                     return
                 overrides = self._extract_overrides(body)
-                provider_name = overrides.provider or self.server.config.default_provider
-                model_name = overrides.model or (
-                    self.server.config.gemini_model
-                    if provider_name == "gemini"
-                    else self.server.config.openai_model
-                    if provider_name == "openai"
-                    else "demo-studio-v1"
-                )
+                adk_model, provider_name, _ = self.server.engine.resolve_adk_model(overrides)
                 session = self.server.storage.create_session(
                     topic=topic,
                     title=str(body.get("title") or "").strip() or None,
@@ -229,12 +235,10 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                     notes=str(body.get("notes") or ""),
                     pause_for_outline=bool(body.get("pause_for_outline", False)),
                     provider=provider_name,
-                    model=model_name,
+                    model=adk_model.model,
                 )
                 started = False
                 if body.get("auto_start", True):
-                    # Validate provider upfront so missing API key fails immediately with clear 400
-                    self.server.engine.resolve_provider(overrides)
                     started = self.server.engine.start_generation_async(
                         session["id"], overrides=overrides
                     )
@@ -252,7 +256,7 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Provide at least one blog topic.")
                     return
                 overrides = self._extract_overrides(body)
-                self.server.engine.resolve_provider(overrides)
+                self.server.engine.resolve_adk_model(overrides)
                 batch = self.server.engine.start_batch_async(
                     name=str(body.get("name") or f"Batch ({len(topics)} posts)"),
                     topics=[str(t) for t in topics],
@@ -275,7 +279,7 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                 overrides = self._extract_overrides(body)
 
                 if action == "generate":
-                    self.server.engine.resolve_provider(overrides)
+                    self.server.engine.resolve_adk_model(overrides)
                     started = self.server.engine.start_generation_async(
                         session_id, overrides=overrides
                     )
@@ -289,7 +293,7 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                     return
 
                 if action == "approve-outline":
-                    self.server.engine.resolve_provider(overrides)
+                    self.server.engine.resolve_adk_model(overrides)
                     started = self.server.engine.start_generation_async(
                         session_id,
                         overrides=overrides,
@@ -312,7 +316,10 @@ class BlogAgentRequestHandler(BaseHTTPRequestHandler):
                         self._send_error_json("'message' is required.")
                         return
                     result = self.server.engine.chat_refine(
-                        session_id, instruction, overrides=overrides
+                        session_id,
+                        instruction,
+                        force_search=bool(body.get("use_search", False)),
+                        overrides=overrides,
                     )
                     self._send_json(result)
                     return

@@ -1,4 +1,4 @@
-"""Configuration management for the Automated Blog Writer Agent."""
+"""Configuration management for the Google ADK Automated Blog Writer Agent."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def load_dotenv(env_path: Path | None = None) -> None:
 
 @dataclass(frozen=True)
 class AppConfig:
-    """Runtime settings for the server, database, and default LLM provider."""
+    """Runtime settings for the server, SQLite database, and Google ADK models."""
 
     host: str = "0.0.0.0"
     port: int = 8090
@@ -36,6 +36,7 @@ class AppConfig:
     default_provider: str = "demo"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    use_vertex_ai: bool = False
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
@@ -44,14 +45,22 @@ class AppConfig:
     def from_env(cls, root_dir: Path | None = None) -> "AppConfig":
         base = root_dir or Path(__file__).resolve().parent.parent
         load_dotenv(base / ".env")
+        load_dotenv(base / "blog_agent" / ".env")
 
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        gemini_key = (
+            os.environ.get("GOOGLE_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+        )
+        use_vertex = (
+            os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").strip().upper() == "TRUE"
+            or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().upper() == "TRUE"
+        )
         openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
         configured_provider = os.environ.get("BLOG_AGENT_PROVIDER", "").strip().lower()
 
         if configured_provider in ("gemini", "openai", "demo"):
             provider = configured_provider
-        elif gemini_key:
+        elif gemini_key or use_vertex:
             provider = "gemini"
         elif openai_key:
             provider = "openai"
@@ -74,6 +83,7 @@ class AppConfig:
             default_provider=provider,
             gemini_api_key=gemini_key,
             gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+            use_vertex_ai=use_vertex,
             openai_api_key=openai_key,
             openai_base_url=os.environ.get(
                 "OPENAI_BASE_URL", "https://api.openai.com/v1"

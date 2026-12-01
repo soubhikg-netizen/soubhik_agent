@@ -4,11 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "soubhik-blog-agent"
-version = "1.0.0"
-description = "Automated Blog Writer Agent with multi-stage editorial pipeline, quality scoring, interactive frontend studio, and persistent SQLite interaction storage."
+version = "2.0.0"
+description = "Automated Blog Writer Agent built on Google ADK with Google Search grounding, 6-stage editorial workflow, interactive studio UI, and persistent SQLite interaction storage."
 readme = "README.md"
-requires-python = ">=3.10"
-dependencies = []
+requires-python = ">=3.11"
+dependencies = [
+    "google-adk>=2.0.0",
+]
 
 [project.scripts]
 blog-agent = "run:main"

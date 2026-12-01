@@ -398,8 +398,8 @@ html, body {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
 }
 
 .pipeline-step {
@@ -1338,6 +1338,72 @@ html, body {
   flex-wrap: wrap;
   gap: 6px;
   border-top: 1px solid var(--border);
+}
+
+.chat-search-bar {
+  padding: 6px 12px 0;
+}
+
+.chat-search-toggle {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.source-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  text-decoration: none;
+  color: var(--ink-primary);
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.source-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.source-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.source-card-url {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+.research-brief-body {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-primary);
+}
+
+.research-brief-body h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.research-brief-body ul {
+  margin: 6px 0 12px 18px;
+  padding: 0;
+}
+
+.research-brief-body li {
+  margin-bottom: 5px;
 }
 
 .quick-chip {

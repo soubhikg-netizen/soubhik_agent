@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for the Automated Blog Writer Agent web studio."""
+"""CLI entrypoint for the Google ADK Automated Blog Writer Agent Editorial Studio."""
 
 from __future__ import annotations
 
@@ -8,13 +8,15 @@ from pathlib import Path
 import socket
 import sys
 
+import google.adk as adk
+
 from blog_agent.config import AppConfig
 from blog_agent.server import create_server
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Automated Blog Writer Agent — Editorial Studio Server"
+        description="Automated Blog Writer Agent (Google ADK + Google Search) — Editorial Studio Server"
     )
     parser.add_argument("--host", default=None, help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default: 8090)")
@@ -31,6 +33,7 @@ def main() -> None:
             default_provider=cfg.default_provider,
             gemini_api_key=cfg.gemini_api_key,
             gemini_model=cfg.gemini_model,
+            use_vertex_ai=cfg.use_vertex_ai,
             openai_api_key=cfg.openai_api_key,
             openai_base_url=cfg.openai_base_url,
             openai_model=cfg.openai_model,
@@ -38,10 +41,11 @@ def main() -> None:
 
     server = create_server(cfg)
     hostname = socket.gethostname()
-    print(f"Automated Blog Writer Agent running at:")
+    print(f"Automated Blog Writer Agent (Google ADK {getattr(adk, '__version__', '')} + google_search) running at:")
     print(f"  Local:   http://localhost:{cfg.port}")
     print(f"  Network: http://{hostname}:{cfg.port}")
     print(f"  Provider: {cfg.default_provider} | SQLite DB: {cfg.db_path}")
+    print("  Tip: You can also run `adk web .` or `adk run blog_agent` for the ADK Dev UI.")
     sys.stdout.flush()
 
     try:

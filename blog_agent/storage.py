@@ -1,4 +1,4 @@
-"""SQLite persistence layer for blog sessions, agent interactions, runs, drafts, and voice profiles."""
+"""SQLite persistence layer for blog sessions, ADK events, Google Search citations, runs, drafts & voices."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ DEFAULT_VOICE_PROFILES: list[dict[str, str]] = [
         "description": "Sharp, strategic point-of-view written for senior leaders and decision-makers.",
         "guidelines": (
             "Lead with a clear contrarian or strategic thesis in the first two paragraphs. "
-            "Anchor every section in business outcomes, operating tradeoffs, and concrete examples. "
+            "Anchor every section in business outcomes, operating tradeoffs, and concrete verified evidence. "
             "Avoid buzzword fluff, throat-clearing intros, and generic 'in today's fast-paced world' openings. "
             "Use crisp short paragraphs, bold scannable takeaways, and end with 3 concrete actions."
         ),
@@ -35,7 +35,7 @@ DEFAULT_VOICE_PROFILES: list[dict[str, str]] = [
         "guidelines": (
             "Write for experienced engineers and architects. Explain why a pattern works, when it fails, "
             "and what tradeoffs matter in production. Include structured comparison tables, concrete workflows, "
-            "or pseudocode/architecture blocks where helpful. Prioritize clarity and precision over hype."
+            "or pseudocode/architecture blocks where helpful. Prioritize clarity and verifiable facts over hype."
         ),
     },
     {
@@ -89,8 +89,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     status TEXT NOT NULL DEFAULT 'idle',
     current_stage TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT 'demo',
-    model TEXT NOT NULL DEFAULT 'demo-studio-v1',
+    model TEXT NOT NULL DEFAULT 'gemini-2.5-flash-demo-studio',
     quality_score INTEGER,
+    research_json TEXT,
     strategy_json TEXT,
     outline_json TEXT,
     error_message TEXT,
@@ -117,6 +118,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     status TEXT NOT NULL,
     input_summary TEXT NOT NULL DEFAULT '',
     output_json TEXT NOT NULL DEFAULT '{}',
+    grounding_json TEXT NOT NULL DEFAULT '{}',
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
@@ -127,6 +129,20 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_session ON agent_runs(session_id, id);
+
+CREATE TABLE IF NOT EXISTS adk_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    invocation_id TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    node_path TEXT NOT NULL DEFAULT '',
+    text_preview TEXT NOT NULL DEFAULT '',
+    grounding_json TEXT NOT NULL DEFAULT '{}',
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_adk_events_session ON adk_events(session_id, id);
 
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,7 +189,7 @@ def _count_words(text: str) -> int:
 
 
 class BlogStorage:
-    """Thread-safe SQLite store for all blog sessions and agent interactions."""
+    """Thread-safe SQLite store for all blog sessions, ADK events, search sources, and interactions."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -202,9 +218,23 @@ class BlogStorage:
                 self._conn.rollback()
                 raise
 
+    def _ensure_column(
+        self, conn: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        cols = {
+            r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
     def _initialize(self) -> None:
         with self._tx() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Safe schema migrations for DBs created before Google ADK refactor
+            self._ensure_column(conn, "sessions", "research_json", "TEXT")
+            self._ensure_column(
+                conn, "agent_runs", "grounding_json", "TEXT NOT NULL DEFAULT '{}'"
+            )
             now = utc_now()
             for idx, profile in enumerate(DEFAULT_VOICE_PROFILES):
                 conn.execute(
@@ -288,7 +318,7 @@ class BlogStorage:
         notes: str = "",
         pause_for_outline: bool = False,
         provider: str = "demo",
-        model: str = "demo-studio-v1",
+        model: str = "gemini-2.5-flash-demo-studio",
     ) -> dict[str, Any]:
         session_id = uuid.uuid4().hex[:12]
         now = utc_now()
@@ -343,6 +373,7 @@ class BlogStorage:
             "provider",
             "model",
             "quality_score",
+            "research_json",
             "strategy_json",
             "outline_json",
             "error_message",
@@ -351,7 +382,9 @@ class BlogStorage:
         for key, value in fields.items():
             if key not in allowed:
                 continue
-            if key in ("strategy_json", "outline_json") and not isinstance(value, str):
+            if key in ("research_json", "strategy_json", "outline_json") and not isinstance(
+                value, str
+            ):
                 updates[key] = json.dumps(value) if value is not None else None
             elif key == "pause_for_outline":
                 updates[key] = 1 if value else 0
@@ -422,6 +455,13 @@ class BlogStorage:
                     (session_id,),
                 ).fetchall()
             ]
+            adk_events = [
+                self._serialize_adk_event(dict(r))
+                for r in self._conn.execute(
+                    "SELECT * FROM adk_events WHERE session_id = ? ORDER BY id ASC",
+                    (session_id,),
+                ).fetchall()
+            ]
             drafts = [
                 self._serialize_draft(dict(r))
                 for r in self._conn.execute(
@@ -433,6 +473,7 @@ class BlogStorage:
 
         session["messages"] = messages
         session["agent_runs"] = runs
+        session["adk_events"] = adk_events
         session["drafts"] = drafts
         session["latest_draft"] = drafts[-1] if drafts else None
         session["voice_profile"] = voice
@@ -440,6 +481,7 @@ class BlogStorage:
 
     def _serialize_session_summary(self, row: dict[str, Any]) -> dict[str, Any]:
         row["pause_for_outline"] = bool(row.get("pause_for_outline"))
+        row["research"] = _loads_safe(row.pop("research_json", None), None)
         row["strategy"] = _loads_safe(row.pop("strategy_json", None), None)
         row["outline"] = _loads_safe(row.pop("outline_json", None), None)
         return row
@@ -450,6 +492,12 @@ class BlogStorage:
 
     def _serialize_run(self, row: dict[str, Any]) -> dict[str, Any]:
         row["output"] = _loads_safe(row.pop("output_json", "{}"), {})
+        row["grounding"] = _loads_safe(row.pop("grounding_json", "{}"), {})
+        return row
+
+    def _serialize_adk_event(self, row: dict[str, Any]) -> dict[str, Any]:
+        row["grounding"] = _loads_safe(row.pop("grounding_json", "{}"), {})
+        row["usage"] = _loads_safe(row.pop("usage_json", "{}"), {})
         return row
 
     def _serialize_draft(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -459,7 +507,7 @@ class BlogStorage:
         return row
 
     # ------------------------------------------------------------------
-    # Messages (Agent Interaction History)
+    # Messages
     # ------------------------------------------------------------------
     def add_message(
         self,
@@ -496,7 +544,7 @@ class BlogStorage:
         return self._serialize_message(dict(row))
 
     # ------------------------------------------------------------------
-    # Agent Runs (Stage Execution Audit Log)
+    # Agent Runs & ADK Events
     # ------------------------------------------------------------------
     def record_agent_run(
         self,
@@ -508,6 +556,7 @@ class BlogStorage:
         output: Any,
         provider: str,
         model: str,
+        grounding: dict[str, Any] | None = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         duration_ms: int = 0,
@@ -518,10 +567,10 @@ class BlogStorage:
             cur = conn.execute(
                 """
                 INSERT INTO agent_runs (
-                    session_id, stage, status, input_summary, output_json,
+                    session_id, stage, status, input_summary, output_json, grounding_json,
                     provider, model, prompt_tokens, completion_tokens,
                     duration_ms, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -529,6 +578,7 @@ class BlogStorage:
                     status,
                     input_summary,
                     json.dumps(output if output is not None else {}),
+                    json.dumps(grounding or {}),
                     provider,
                     model,
                     int(prompt_tokens or 0),
@@ -543,6 +593,43 @@ class BlogStorage:
                 "SELECT * FROM agent_runs WHERE id = ?", (run_id,)
             ).fetchone()
         return self._serialize_run(dict(row))
+
+    def record_adk_event(
+        self,
+        *,
+        session_id: str,
+        invocation_id: str,
+        author: str,
+        node_path: str,
+        text_preview: str,
+        grounding: dict[str, Any] | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO adk_events (
+                    session_id, invocation_id, author, node_path, text_preview,
+                    grounding_json, usage_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    invocation_id,
+                    author,
+                    node_path,
+                    text_preview[:500],
+                    json.dumps(grounding or {}),
+                    json.dumps(usage or {}),
+                    now,
+                ),
+            )
+            ev_id = cur.lastrowid
+            row = conn.execute(
+                "SELECT * FROM adk_events WHERE id = ?", (ev_id,)
+            ).fetchone()
+        return self._serialize_adk_event(dict(row))
 
     # ------------------------------------------------------------------
     # Draft Revisions
@@ -628,7 +715,14 @@ class BlogStorage:
                     session_ids_json, created_at, updated_at
                 ) VALUES (?, ?, 'running', ?, 0, 0, ?, ?, ?)
                 """,
-                (job_id, name.strip() or "Batch Production Run", len(session_ids), json.dumps(session_ids), now, now),
+                (
+                    job_id,
+                    name.strip() or "Batch Production Run",
+                    len(session_ids),
+                    json.dumps(session_ids),
+                    now,
+                    now,
+                ),
             )
         return self.get_batch_job(job_id)  # type: ignore[return-value]
 
@@ -695,6 +789,9 @@ class BlogStorage:
             total_drafts = self._conn.execute(
                 "SELECT COUNT(*) FROM drafts"
             ).fetchone()[0]
+            total_adk_events = self._conn.execute(
+                "SELECT COUNT(*) FROM adk_events"
+            ).fetchone()[0]
             avg_score_row = self._conn.execute(
                 "SELECT AVG(quality_score) FROM sessions WHERE quality_score IS NOT NULL"
             ).fetchone()
@@ -704,5 +801,6 @@ class BlogStorage:
             "completed_sessions": completed_sessions,
             "total_messages": total_messages,
             "total_drafts": total_drafts,
+            "total_adk_events": total_adk_events,
             "average_quality_score": avg_score,
         }

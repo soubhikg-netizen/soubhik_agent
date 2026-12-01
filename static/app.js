@@ -3,7 +3,7 @@
    ========================================================================== */
 
 (() => {
-  const STAGES = ["strategist", "architect", "writer", "critic", "editor"];
+  const STAGES = ["research", "strategist", "architect", "writer", "critic", "editor"];
   const SETTINGS_KEY = "blogcraft_llm_settings_v1";
 
   const SAMPLES = {
@@ -98,7 +98,7 @@
         base_url: state.settings.openaiBaseUrl || state.health?.openai_base_url || "https://api.openai.com/v1",
       };
     }
-    return { provider: "demo", model: "demo-studio-v1" };
+    return { provider: "demo", model: "gemini-2.5-flash-demo-studio" };
   }
 
   function llmHeaders() {
@@ -312,9 +312,10 @@
     $("pipeline-bar").hidden = true;
     $("workspace-actions").hidden = true;
     $("workspace-title").textContent = "New Blog Brief";
-    $("workspace-meta").textContent = "Configure your brief and launch the 5-stage editorial agent";
+    $("workspace-meta").textContent = "Configure your brief and launch the 6-stage Google ADK + Google Search pipeline";
     $("chat-messages").innerHTML = `<div class="chat-empty"><p>Start a new blog post or pick a saved session from the library to view its complete interaction history and co-edit interactively.</p></div>`;
     $("chat-quick-prompts").hidden = true;
+    $("chat-search-bar").hidden = true;
     $("chat-input").disabled = true;
     $("btn-send-chat").disabled = true;
     renderSessionList();
@@ -335,16 +336,16 @@
     const dot = $("provider-dot");
     const label = $("provider-label");
     if (cfg.provider === "gemini") {
-      const hasKey = Boolean(cfg.api_key || state.health?.has_gemini_key);
+      const hasKey = Boolean(cfg.api_key || state.health?.has_gemini_key || state.health?.use_vertex_ai);
       dot.classList.toggle("live", hasKey);
-      label.textContent = hasKey ? `Gemini · ${cfg.model}` : "Gemini (key needed)";
+      label.textContent = hasKey ? `ADK Gemini · ${cfg.model}` : "ADK Gemini (key needed)";
     } else if (cfg.provider === "openai") {
       const hasKey = Boolean(cfg.api_key || state.health?.has_openai_key);
       dot.classList.toggle("live", hasKey);
-      label.textContent = hasKey ? `OpenAI · ${cfg.model}` : "OpenAI (key needed)";
+      label.textContent = hasKey ? `ADK OpenAI · ${cfg.model}` : "ADK OpenAI (key needed)";
     } else {
       dot.classList.remove("live");
-      label.textContent = "Demo Studio (Offline)";
+      label.textContent = "ADK Demo Studio (Offline)";
     }
   }
 
@@ -434,6 +435,7 @@
     renderPipelineSteps(s);
     renderOutlineGate(s);
     renderPreviewAndEditor(s, activeDraft);
+    renderResearchAndSources(s);
     renderQualityAndSeo(s, activeDraft);
     renderTraceLog(s);
     renderChatPanel(s);
@@ -527,6 +529,50 @@
     $("editor-title-input").value = draft.title;
     $("markdown-editor").value = draft.markdown_content;
     $("editor-word-count").textContent = `${draft.word_count} words`;
+  }
+
+  function renderResearchAndSources(s) {
+    const el = $("research-panel-content");
+    const research = s.research;
+    if (!research || (!research.summary && !(research.sources || []).length)) {
+      el.innerHTML = `<div class="empty-state"><p>Google Search queries, grounded web citations, and the ADK Research Agent brief will appear here once Stage 1 completes.</p></div>`;
+      return;
+    }
+
+    const queries = research.search_queries || [];
+    const sources = research.sources || [];
+    el.innerHTML = `
+      <div class="panel-card">
+        <h3>Google Search Queries Executed (${queries.length})</h3>
+        ${
+          queries.length
+            ? `<div class="tag-list">${queries.map((q) => `<span class="tag-pill">🔍 ${escapeHtml(q)}</span>`).join("")}</div>`
+            : `<p class="muted-text" style="margin:0">No search queries recorded (enable Gemini provider for live Google Search grounding).</p>`
+        }
+      </div>
+
+      <div class="panel-card">
+        <h3>Grounded Web Sources &amp; Citations (${sources.length})</h3>
+        ${
+          sources.length
+            ? `<div class="source-grid">${sources
+                .map(
+                  (src) => `
+                  <a class="source-card" href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer">
+                    <span class="source-card-title">${escapeHtml(src.title || src.url)}</span>
+                    <span class="source-card-url">${escapeHtml(src.url)}</span>
+                  </a>`
+                )
+                .join("")}</div>`
+            : `<p class="muted-text" style="margin:0">No external web source URLs returned for this run.</p>`
+        }
+      </div>
+
+      <div class="panel-card">
+        <h3>ADK Web Research Brief</h3>
+        <div class="research-brief-body">${renderMarkdown(research.summary || "")}</div>
+      </div>
+    `;
   }
 
   function renderQualityAndSeo(s, draft) {
@@ -634,29 +680,51 @@
   function renderTraceLog(s) {
     const el = $("trace-panel-content");
     const runs = s.agent_runs || [];
-    if (!runs.length) {
-      el.innerHTML = `<div class="empty-state"><p>No agent runs recorded yet for this session.</p></div>`;
+    const adkEvents = s.adk_events || [];
+    if (!runs.length && !adkEvents.length) {
+      el.innerHTML = `<div class="empty-state"><p>No Google ADK runs recorded yet for this session.</p></div>`;
       return;
     }
-    el.innerHTML = runs
+    const runsHtml = runs
       .map(
         (r) => `
         <div class="trace-card">
           <div class="trace-head">
-            <span class="trace-stage">${escapeHtml(r.stage)}</span>
+            <span class="trace-stage">ADK · ${escapeHtml(r.stage)}</span>
             <span class="trace-metrics">
               ${escapeHtml(r.provider)}/${escapeHtml(r.model)} · ${r.duration_ms}ms · ${r.prompt_tokens} in / ${r.completion_tokens} out · ${formatTime(r.created_at)}
             </span>
           </div>
           <div class="trace-summary">${escapeHtml(r.input_summary)}</div>
+          ${
+            (r.grounding?.search_queries || []).length
+              ? `<div class="tag-list" style="margin-bottom:8px">${r.grounding.search_queries.map((q) => `<span class="tag-pill">🔍 ${escapeHtml(q)}</span>`).join("")}</div>`
+              : ""
+          }
           ${r.error_message ? `<div style="color:var(--danger);font-size:12px">${escapeHtml(r.error_message)}</div>` : ""}
           <details>
             <summary style="cursor:pointer;font-size:12px;color:var(--accent);font-weight:600">Inspect Stored Stage Artifact (JSON)</summary>
-            <pre class="trace-json">${escapeHtml(JSON.stringify(r.output, null, 2))}</pre>
+            <pre class="trace-json">${escapeHtml(JSON.stringify({ output: r.output, grounding: r.grounding }, null, 2))}</pre>
           </details>
         </div>`
       )
       .join("");
+
+    const eventsHtml = adkEvents.length
+      ? `
+        <div class="trace-card">
+          <div class="trace-head">
+            <span class="trace-stage">Persisted Google ADK Runner Events (${adkEvents.length})</span>
+            <span class="trace-metrics">SQLite · adk_events</span>
+          </div>
+          <details style="margin-top:8px">
+            <summary style="cursor:pointer;font-size:12px;color:var(--accent);font-weight:600">Inspect Raw ADK Event Stream</summary>
+            <pre class="trace-json">${escapeHtml(JSON.stringify(adkEvents, null, 2))}</pre>
+          </details>
+        </div>`
+      : "";
+
+    el.innerHTML = runsHtml + eventsHtml;
   }
 
   function renderChatPanel(s) {
@@ -667,6 +735,7 @@
     $("chat-input").disabled = !canChat;
     $("btn-send-chat").disabled = !canChat;
     $("chat-quick-prompts").hidden = !canChat;
+    $("chat-search-bar").hidden = !canChat;
 
     if (!msgs.length) {
       box.innerHTML = `<div class="chat-empty"><p>Interactions for this session will appear and persist here automatically.</p></div>`;
@@ -977,7 +1046,7 @@
         b.classList.toggle("active", active);
         b.setAttribute("aria-selected", String(active));
       });
-      ["preview", "editor", "quality", "trace"].forEach((t) => {
+      ["preview", "editor", "research", "quality", "trace"].forEach((t) => {
         $(`panel-${t}`).hidden = t !== tab;
       });
     });
@@ -1069,23 +1138,29 @@
       toast("Copied snippet to clipboard.");
     });
 
-    // Interactive Co-Editor Chat
-    async function sendChatMessage(text) {
+    // Interactive Co-Editor Chat (with optional Google Search grounding)
+    async function sendChatMessage(text, overrideSearch = null) {
       if (!state.activeSession || !text.trim()) return;
       const input = $("chat-input");
       const btn = $("btn-send-chat");
+      const useSearch = overrideSearch !== null ? overrideSearch : $("chat-use-search").checked;
       input.disabled = true;
       btn.disabled = true;
-      btn.textContent = "...";
+      btn.textContent = useSearch ? "Searching..." : "...";
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/chat`, {
           method: "POST",
-          body: JSON.stringify({ message: text.trim() }),
+          body: JSON.stringify({ message: text.trim(), use_search: useSearch }),
         });
         input.value = "";
+        $("chat-use-search").checked = false;
         if (res.draft) {
           state.selectedVersion = res.draft.version;
-          toast(`Draft updated to v${res.draft.version}`);
+          toast(
+            res.used_google_search
+              ? `Google Search grounded draft updated to v${res.draft.version}`
+              : `Draft updated to v${res.draft.version}`
+          );
         }
         await openSession(state.activeSession.id, { keepVersion: Boolean(res.draft) });
         await refreshSessions();
@@ -1112,7 +1187,7 @@
     $("chat-quick-prompts").addEventListener("click", (ev) => {
       const chip = ev.target.closest("[data-prompt]");
       if (!chip) return;
-      sendChatMessage(chip.dataset.prompt);
+      sendChatMessage(chip.dataset.prompt, chip.dataset.useSearch === "true");
     });
 
     // Settings modal

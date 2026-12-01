@@ -50,6 +50,8 @@ class TestBlogAgentAPI(unittest.TestCase):
         status, data = self._req("GET", "/api/health")
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["framework"], "google-adk")
+        self.assertTrue(data["google_search_tool"])
 
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
             html = resp.read().decode("utf-8")
@@ -84,13 +86,14 @@ class TestBlogAgentAPI(unittest.TestCase):
         self.assertEqual(session["status"], "completed")
         self.assertEqual(len(session["drafts"]), 2)
 
-        # Interactive chat refinement
+        # Interactive chat refinement with Google Search grounding
         c_status, chat_res = self._req(
             "POST",
             f"/api/sessions/{sid}/chat",
-            {"message": "Sharpen the opening hook"},
+            {"message": "Add latest 2026 benchmarks", "use_search": True},
         )
         self.assertEqual(c_status, 200)
+        self.assertTrue(chat_res["used_google_search"])
         self.assertEqual(chat_res["draft"]["version"], 3)
 
         # Manual draft save

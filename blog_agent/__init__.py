@@ -1,3 +1,6 @@
-"""Automated Blog Writer Agent package."""
+"""Automated Blog Writer Agent built on Google ADK."""
 
-__version__ = "1.0.0"
+from . import agent
+
+__version__ = "2.0.0"
+__all__ = ["agent", "__version__"]

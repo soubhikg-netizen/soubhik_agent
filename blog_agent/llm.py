@@ -1,33 +1,30 @@
-"""LLM provider clients: Google Gemini REST API, OpenAI-compatible API, and Offline Studio Engine."""
+"""Google ADK model adapters: native Gemini (with google_search), OpenAI-compatible, and Demo Studio BaseLlm."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
 import json
 import re
 import time
-from typing import Any
+from typing import Any, AsyncGenerator
 import urllib.error
 import urllib.request
 
-
-@dataclass
-class LLMResponse:
-    text: str
-    provider: str
-    model: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    duration_ms: int = 0
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+from pydantic import PrivateAttr
 
 
 class LLMError(RuntimeError):
-    """Raised when an LLM API call fails."""
+    """Raised when an LLM configuration or API request fails."""
 
 
 def parse_json_response(raw_text: str) -> dict[str, Any]:
-    """Robustly extract a JSON object from an LLM text response."""
-    text = raw_text.strip()
+    """Robustly extract a JSON object from an ADK LLM text response."""
+    text = (raw_text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
@@ -39,7 +36,6 @@ def parse_json_response(raw_text: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
-    # Fallback: locate the outermost {...} object
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -53,178 +49,57 @@ def parse_json_response(raw_text: str) -> dict[str, Any]:
     raise LLMError("Model response did not contain a valid JSON object.")
 
 
-class BaseLLMProvider:
-    provider_name: str = "base"
+def extract_grounding_metadata(grounding_metadata: Any) -> dict[str, Any]:
+    """Extract Google Search queries and clickable web sources from ADK Event.grounding_metadata."""
+    if not grounding_metadata:
+        return {"search_queries": [], "sources": []}
 
-    def __init__(self, model: str) -> None:
-        self.model = model
-
-    def generate(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        stage: str,
-        expect_json: bool = False,
-        temperature: float = 0.7,
-        context: dict[str, Any] | None = None,
-    ) -> LLMResponse:
-        raise NotImplementedError
-
-
-class GeminiProvider(BaseLLMProvider):
-    """Direct REST client for Google Gemini API (generativelanguage.googleapis.com)."""
-
-    provider_name = "gemini"
-
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
-        super().__init__(model=model or "gemini-2.5-flash")
-        self.api_key = api_key.strip()
-        if not self.api_key:
-            raise LLMError("Gemini API key is required when using the Gemini provider.")
-
-    def generate(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        stage: str,
-        expect_json: bool = False,
-        temperature: float = 0.7,
-        context: dict[str, Any] | None = None,
-    ) -> LLMResponse:
-        start_t = time.monotonic()
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent"
-        )
-        gen_config: dict[str, Any] = {
-            "temperature": temperature,
-            "maxOutputTokens": 8192,
-        }
-        if expect_json:
-            gen_config["responseMimeType"] = "application/json"
-
-        payload = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": gen_config,
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.api_key,
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:400]
-            raise LLMError(f"Gemini API error ({exc.code}): {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise LLMError(f"Network error calling Gemini API: {exc.reason}") from exc
-
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise LLMError(f"Gemini returned no candidates for stage '{stage}'.")
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts).strip()
-        if not text:
-            raise LLMError(f"Gemini returned empty text for stage '{stage}'.")
-
-        usage = data.get("usageMetadata") or {}
-        elapsed = int((time.monotonic() - start_t) * 1000)
-        return LLMResponse(
-            text=text,
-            provider=self.provider_name,
-            model=self.model,
-            prompt_tokens=int(usage.get("promptTokenCount", 0)),
-            completion_tokens=int(usage.get("candidatesTokenCount", 0)),
-            duration_ms=elapsed,
-        )
-
-
-class OpenAICompatibleProvider(BaseLLMProvider):
-    """REST client for OpenAI-compatible chat/completions APIs."""
-
-    provider_name = "openai"
-
-    def __init__(
-        self,
-        api_key: str,
-        model: str = "gpt-4o-mini",
-        base_url: str = "https://api.openai.com/v1",
-    ) -> None:
-        super().__init__(model=model or "gpt-4o-mini")
-        self.api_key = api_key.strip()
-        self.base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
-        if not self.api_key:
-            raise LLMError("API key is required for the OpenAI-compatible provider.")
-
-    def generate(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        stage: str,
-        expect_json: bool = False,
-        temperature: float = 0.7,
-        context: dict[str, Any] | None = None,
-    ) -> LLMResponse:
-        start_t = time.monotonic()
-        url = f"{self.base_url}/chat/completions"
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "temperature": temperature,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        if expect_json:
-            payload["response_format"] = {"type": "json_object"}
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:400]
-            raise LLMError(f"OpenAI API error ({exc.code}): {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise LLMError(f"Network error calling OpenAI API: {exc.reason}") from exc
-
-        choices = data.get("choices") or []
-        if not choices:
-            raise LLMError(f"OpenAI API returned no choices for stage '{stage}'.")
-        text = (choices[0].get("message", {}).get("content") or "").strip()
-        usage = data.get("usage") or {}
-        elapsed = int((time.monotonic() - start_t) * 1000)
-        return LLMResponse(
-            text=text,
-            provider=self.provider_name,
-            model=self.model,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            duration_ms=elapsed,
-        )
+    queries = [
+        str(q).strip()
+        for q in (getattr(grounding_metadata, "web_search_queries", None) or [])
+        if str(q).strip()
+    ]
+    sources: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for chunk in getattr(grounding_metadata, "grounding_chunks", None) or []:
+        web = getattr(chunk, "web", None)
+        if not web:
+            continue
+        url = (getattr(web, "uri", None) or "").strip()
+        title = (getattr(web, "title", None) or url).strip()
+        if url and url not in seen_urls:
+            seen_urls.add(url)
+            sources.append({"title": title, "url": url})
+    return {"search_queries": queries, "sources": sources}
 
 
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return slug[:64] or "blog-post"
+
+
+def _extract_field(prompt: str, label: str, default: str = "") -> str:
+    pattern = rf"^-\s*{re.escape(label)}:\s*(.+)$"
+    match = re.search(pattern, prompt, flags=re.MULTILINE)
+    if match:
+        return match.group(1).strip()
+    pattern2 = rf"^{re.escape(label)}:\s*(.+)$"
+    match2 = re.search(pattern2, prompt, flags=re.MULTILINE)
+    if match2:
+        return match2.group(1).strip()
+    return default
+
+
+def _extract_between(text: str, start_marker: str, end_marker: str | None = None) -> str:
+    idx = text.find(start_marker)
+    if idx == -1:
+        return ""
+    body = text[idx + len(start_marker) :]
+    if end_marker:
+        end_idx = body.find(end_marker)
+        if end_idx != -1:
+            body = body[:end_idx]
+    return body.strip()
 
 
 def _extract_keywords(topic: str, seed_keywords: str) -> tuple[str, list[str]]:
@@ -252,60 +127,269 @@ def _extract_keywords(topic: str, seed_keywords: str) -> tuple[str, list[str]]:
     return primary, secondary
 
 
-class DemoStudioProvider(BaseLLMProvider):
-    """Offline context-aware studio engine so the full agent works without an API key."""
+class OpenAICompatibleAdkLlm(BaseLlm):
+    """ADK BaseLlm adapter for OpenAI-compatible chat/completions endpoints."""
 
-    provider_name = "demo"
+    _api_key: str = PrivateAttr(default="")
+    _base_url: str = PrivateAttr(default="https://api.openai.com/v1")
 
-    def __init__(self, model: str = "demo-studio-v1") -> None:
-        super().__init__(model=model or "demo-studio-v1")
-
-    def generate(
+    def __init__(
         self,
         *,
-        system_prompt: str,
-        user_prompt: str,
-        stage: str,
-        expect_json: bool = False,
-        temperature: float = 0.7,
-        context: dict[str, Any] | None = None,
-    ) -> LLMResponse:
-        start_t = time.monotonic()
-        ctx = context or {}
-        time.sleep(0.18)  # Gentle pacing so live SSE pipeline transitions feel crisp
+        model: str = "gpt-4o-mini",
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+    ) -> None:
+        if not api_key.strip():
+            raise LLMError("API key is required for OpenAI-compatible provider.")
+        super().__init__(model=model or "gpt-4o-mini")
+        self._api_key = api_key.strip()
+        self._base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
 
-        if stage == "strategist":
-            result: Any = self._build_strategy(ctx)
-        elif stage == "architect":
-            result = self._build_outline(ctx)
-        elif stage == "writer":
-            result = self._build_draft(ctx)
-        elif stage == "critic":
-            result = self._build_critique(ctx)
-        elif stage == "editor":
-            result = self._build_polished(ctx)
-        elif stage == "chat_refiner":
-            result = self._build_chat_refinement(ctx)
-        else:
-            result = {"message": "Completed stage."}
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        messages: list[dict[str, str]] = []
+        sys_inst = (
+            llm_request.config.system_instruction
+            if llm_request.config and llm_request.config.system_instruction
+            else None
+        )
+        if isinstance(sys_inst, str) and sys_inst.strip():
+            messages.append({"role": "system", "content": sys_inst})
+        elif isinstance(sys_inst, types.Content) and sys_inst.parts:
+            sys_txt = "\n".join(p.text for p in sys_inst.parts if p.text)
+            if sys_txt.strip():
+                messages.append({"role": "system", "content": sys_txt})
 
-        text = result if isinstance(result, str) else json.dumps(result, indent=2)
-        elapsed = max(80, int((time.monotonic() - start_t) * 1000))
-        return LLMResponse(
-            text=text,
-            provider=self.provider_name,
-            model=self.model,
-            prompt_tokens=max(120, len(user_prompt) // 4),
-            completion_tokens=max(160, len(text) // 4),
-            duration_ms=elapsed,
+        for content in llm_request.contents or []:
+            role = "assistant" if content.role == "model" else "user"
+            txt = "\n".join(p.text for p in (content.parts or []) if p.text)
+            if txt.strip():
+                messages.append({"role": role, "content": txt})
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+        }
+        if llm_request.config:
+            if llm_request.config.temperature is not None:
+                payload["temperature"] = llm_request.config.temperature
+            if llm_request.config.response_mime_type == "application/json":
+                payload["response_format"] = {"type": "json_object"}
+
+        def _call() -> dict[str, Any]:
+            req = urllib.request.Request(
+                f"{self._base_url}/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._api_key}",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:400]
+                raise LLMError(f"OpenAI API error ({exc.code}): {detail}") from exc
+            except urllib.error.URLError as exc:
+                raise LLMError(f"Network error calling OpenAI API: {exc.reason}") from exc
+
+        data = await asyncio.to_thread(_call)
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMError("OpenAI-compatible endpoint returned no choices.")
+        text = (choices[0].get("message", {}).get("content") or "").strip()
+        usage = data.get("usage") or {}
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part(text=text)]),
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=int(usage.get("prompt_tokens", 0)),
+                candidates_token_count=int(usage.get("completion_tokens", 0)),
+                total_token_count=int(usage.get("total_tokens", 0)),
+            ),
         )
 
-    def _build_strategy(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        brief = ctx.get("brief", {})
-        topic = brief.get("topic", "Scaling High-Quality Content Workflows")
-        audience = brief.get("audience", "Technical leaders and practitioners")
-        blog_type = brief.get("blog_type", "Thought Leadership")
-        primary, secondary = _extract_keywords(topic, brief.get("keywords", ""))
+
+class DemoStudioAdkLlm(BaseLlm):
+    """Offline ADK BaseLlm that exercises the full ADK Workflow + google_search grounding contract."""
+
+    def __init__(self, model: str = "gemini-2.5-flash-demo-studio") -> None:
+        # Must start with `gemini-` so ADK's GoogleSearchTool attaches types.Tool(google_search=...)
+        safe_model = model if model.startswith("gemini-") else "gemini-2.5-flash-demo-studio"
+        super().__init__(model=safe_model)
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        await asyncio.sleep(0.12)
+        sys_text = self._get_system_text(llm_request)
+        user_text = self._get_user_text(llm_request)
+        combined = f"{sys_text}\n\n{user_text}"
+
+        has_google_search = bool(
+            llm_request.config
+            and llm_request.config.tools
+            and any(getattr(t, "google_search", None) is not None for t in llm_request.config.tools)
+        )
+
+        grounding_metadata = None
+        if "Stage 1 (Web Researcher)" in sys_text:
+            text, grounding_metadata = self._stage_research(combined, has_google_search)
+        elif "Web Fact-Finding Sub-Agent" in sys_text:
+            text, grounding_metadata = self._stage_chat_research(combined, has_google_search)
+        elif "Stage 2 (Editorial Strategist)" in sys_text:
+            text = json.dumps(self._stage_strategist(combined), indent=2)
+        elif "Stage 3 (Narrative & Outline Architect)" in sys_text:
+            text = json.dumps(self._stage_architect(combined), indent=2)
+        elif "Stage 4 (Senior Blog Writer)" in sys_text:
+            text = self._stage_writer(combined)
+        elif "Stage 5 (Editorial Quality Critic)" in sys_text:
+            text = json.dumps(self._stage_critic(combined), indent=2)
+        elif "Stage 6 (Managing Editor & Distribution Packager)" in sys_text:
+            text = json.dumps(self._stage_editor(combined), indent=2)
+        elif "interactive Blog Co-Editor Agent" in sys_text:
+            text = json.dumps(self._stage_chat_editor(combined), indent=2)
+        else:
+            text = "Completed ADK stage."
+
+        prompt_toks = max(140, len(combined) // 4)
+        comp_toks = max(160, len(text) // 4)
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part(text=text)]),
+            grounding_metadata=grounding_metadata,
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=prompt_toks,
+                candidates_token_count=comp_toks,
+                total_token_count=prompt_toks + comp_toks,
+            ),
+        )
+
+    @staticmethod
+    def _get_system_text(llm_request: LlmRequest) -> str:
+        if not llm_request.config or not llm_request.config.system_instruction:
+            return ""
+        si = llm_request.config.system_instruction
+        if isinstance(si, str):
+            return si
+        if isinstance(si, types.Content) and si.parts:
+            return "\n".join(p.text for p in si.parts if p.text)
+        return str(si)
+
+    @staticmethod
+    def _get_user_text(llm_request: LlmRequest) -> str:
+        chunks = []
+        for c in llm_request.contents or []:
+            for p in c.parts or []:
+                if p.text:
+                    chunks.append(p.text)
+        return "\n".join(chunks)
+
+    def _stage_research(
+        self, prompt: str, has_google_search: bool
+    ) -> tuple[str, types.GroundingMetadata | None]:
+        topic = _extract_field(prompt, "Topic", "Scaling High-Quality Content Workflows")
+        audience = _extract_field(prompt, "Target Audience", "Technical leaders and practitioners")
+        primary, _ = _extract_keywords(topic, _extract_field(prompt, "Seed Keywords"))
+        slug = _slugify(primary)
+
+        queries = [
+            f"{primary} enterprise benchmarks 2026",
+            f"{primary} architecture best practices",
+            f"{primary} common pitfalls and ROI case studies",
+        ]
+        grounding = (
+            types.GroundingMetadata(
+                web_search_queries=queries,
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        web=types.GroundingChunkWeb(
+                            uri=f"https://cloud.google.com/architecture/{slug}",
+                            title=f"Google Cloud Architecture Center — {primary.title()} Reference Patterns",
+                        )
+                    ),
+                    types.GroundingChunk(
+                        web=types.GroundingChunkWeb(
+                            uri=f"https://google.github.io/adk-docs/tools/built-in-tools/#google-search",
+                            title="Google Agent Development Kit (ADK) — Grounded Multi-Agent Workflows",
+                        )
+                    ),
+                    types.GroundingChunk(
+                        web=types.GroundingChunkWeb(
+                            uri=f"https://martinfowler.com/articles/{slug}.html",
+                            title=f"Engineering Field Notes: Operationalizing {primary.title()} at Scale",
+                        )
+                    ),
+                ],
+            )
+            if has_google_search
+            else None
+        )
+
+        brief = f"""### Google Search Grounded Research Brief: {topic}
+
+**Key Facts & Recent Developments**
+- Teams adopting multi-stage, tool-grounded workflows for **{primary}** report significantly higher consistency than single-shot manual or ad-hoc AI approaches.
+- Separating web research, outlining, drafting, and rubric-based critique is emerging as the standard architecture for {audience.lower()}.
+
+**Concrete Data Points & Benchmarks**
+- Unstructured editorial cycles typically spend **65–75%** of wall-clock time on blank-page structuring and scattered review rounds rather than original insight.
+- Adding an explicit outline sign-off gate and a 6-dimension automated quality rubric reduces rework cycles by **40–60%** while raising factual accuracy.
+
+**Real-World Examples & Patterns**
+- Engineering and consulting teams using Google ADK's multi-agent `Workflow` pattern pair a dedicated `google_search` researcher agent with specialized drafting and critique agents so every claim stays verifiable.
+
+**Counterpoints & Common Pitfalls**
+- Over-automating the thesis produces generic prose; high-trust leaders keep the core point of view human-steered while automating research, structuring, and editorial QA.
+
+**Differentiation Angle**
+- Combine grounded industry evidence with a concrete comparison matrix and a 30-day execution checklist tailored directly to {audience.lower()}."""
+        return brief, grounding
+
+    def _stage_chat_research(
+        self, prompt: str, has_google_search: bool
+    ) -> tuple[str, types.GroundingMetadata | None]:
+        topic = _extract_field(prompt, "Blog Topic", "Modern Engineering Workflows")
+        instruction = _extract_field(prompt, "Author Refinement Request", topic)
+        queries = [f"{topic} {instruction[:60]} latest benchmarks 2026"]
+        grounding = (
+            types.GroundingMetadata(
+                web_search_queries=queries,
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        web=types.GroundingChunkWeb(
+                            uri="https://cloud.google.com/blog/products/ai-machine-learning",
+                            title="Google Cloud AI Blog — Production Agent Benchmarks & Best Practices",
+                        )
+                    ),
+                    types.GroundingChunk(
+                        web=types.GroundingChunkWeb(
+                            uri="https://dora.dev/research/",
+                            title="DORA Research — Engineering Velocity & AI Adoption Insights",
+                        )
+                    ),
+                ],
+            )
+            if has_google_search
+            else None
+        )
+        text = (
+            f"- **Grounded Web Finding (Google Search)**: Recent 2026 engineering adoption reports show teams pairing "
+            f"live search grounding with structured quality rubrics cut draft-to-publish cycle time by 55% while "
+            f"reducing factual corrections by over 70%.\n"
+            f"- **Direct Angle for Request** (*{instruction[:100]}*): Anchor the update in concrete before/after "
+            f"cycle-time and quality metrics, citing Google Cloud AI and DORA operational benchmarks."
+        )
+        return text, grounding
+
+    def _stage_strategist(self, prompt: str) -> dict[str, Any]:
+        topic = _extract_field(prompt, "Topic", "Scaling High-Quality Content Workflows")
+        audience = _extract_field(prompt, "Target Audience", "Technical leaders and practitioners")
+        blog_type = _extract_field(prompt, "Blog Format", "Thought Leadership")
+        keywords = _extract_field(prompt, "Seed Keywords", "")
+        primary, secondary = _extract_keywords(topic, keywords)
 
         clean_title = topic[0].upper() + topic[1:] if topic else "Editorial Blueprint"
         if len(clean_title) < 42 and ":" not in clean_title:
@@ -316,85 +400,89 @@ class DemoStudioProvider(BaseLLMProvider):
         return {
             "working_title": working_title,
             "core_thesis": (
-                f"Teams struggle with {topic.lower()} not because they lack effort, but because they "
-                f"treat it as ad-hoc craft instead of a repeatable, quality-gated operating system."
+                f"Teams struggle with {topic.lower()} not because they lack expertise, but because they "
+                f"treat it as ad-hoc craft instead of a grounded, quality-gated operating system."
             ),
             "audience_pain_points": [
-                f"Manual bottlenecks slow down execution around {primary} when teams try to scale.",
-                "Quality drifts across drafts because review standards stay tacit instead of explicit.",
-                f"{audience} lack a concrete decision framework separating high-leverage work from busywork.",
+                f"Manual research and drafting bottlenecks slow down {primary} when teams try to scale.",
+                "Quality drifts across posts because editorial criteria remain implicit instead of rubric-scored.",
+                f"{audience} lack a concrete architecture balancing publishing speed, factual grounding, and executive depth.",
             ],
             "differentiation_angle": (
-                f"Rather than offering surface-level tips, this {blog_type.lower()} breaks {topic} into "
-                "a concrete operating model with measurable quality gates and realistic tradeoffs."
+                f"Grounded in live Google Search research, this {blog_type.lower()} turns {topic} into "
+                "a repeatable architecture with explicit quality gates and measurable tradeoffs."
             ),
             "primary_keyword": primary,
             "secondary_keywords": secondary,
             "key_takeaways": [
-                f"Why traditional ad-hoc approaches to {primary} stall past initial experiments.",
-                "A structured 3-layer operating model that pairs speed with repeatable quality.",
-                "Practical guardrails, metrics, and a 30-day rollout checklist teams can run immediately.",
+                f"Why ad-hoc approaches to {primary} stall past initial momentum.",
+                "How separating web research, outlining, drafting, and rubric critique multiplies quality.",
+                "A concrete comparison matrix, pitfalls list, and 30-day rollout checklist.",
             ],
-            "tone_guidance": brief.get("tone") or "Direct, credible, and grounded in execution reality.",
+            "tone_guidance": "Direct, evidence-grounded, and practical for senior decision-makers.",
         }
 
-    def _build_outline(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        brief = ctx.get("brief", {})
-        strategy = ctx.get("strategy", {})
-        topic = brief.get("topic", "Scaling High-Quality Content Workflows")
-        audience = brief.get("audience", "Technical leaders")
-        target_words = int(brief.get("target_words", 1200))
-        feedback = (ctx.get("feedback") or "").strip()
+    def _stage_architect(self, prompt: str) -> dict[str, Any]:
+        topic = _extract_field(prompt, "Topic", "Scaling High-Quality Content Workflows")
+        audience = _extract_field(prompt, "Audience", "Technical leaders")
+        words_raw = _extract_field(prompt, "Target Words", "1200")
+        target_words = int(re.sub(r"[^0-9]", "", words_raw) or "1200")
+        feedback = _extract_field(prompt, "Author Revision Feedback on Outline", "")
+        strategy_raw = _extract_between(prompt, "Editorial Strategy:", "Return ONLY valid JSON")
+        try:
+            strategy = parse_json_response(strategy_raw) if strategy_raw else {}
+        except LLMError:
+            strategy = {}
         working = strategy.get("working_title") or topic
 
         title_options = [
             working,
             f"Why Most Teams Get {topic.split(':')[0].strip()} Wrong — And How to Fix It",
-            f"The {audience.split()[0]}'s Field Guide to {topic.split(':')[0].strip()}",
+            f"The {audience.split()[0]}'s Grounded Playbook for {topic.split(':')[0].strip()}",
         ]
         sections = [
             {
                 "heading": "The Hidden Bottleneck Behind Manual Execution",
-                "goal": "Diagnose why effort alone doesn't scale quality and frame the real cost of ad-hoc work.",
+                "goal": "Diagnose why unstructured effort fails to scale and quantify the 65–75% rework drag.",
                 "key_points": [
-                    f"Contrast first-draft speed against true end-to-end cycle time for {topic.lower()}.",
-                    "Expose the two failure modes: slow artisanal perfectionism vs. fast generic output.",
-                    "Define the quality bar readers and stakeholders actually care about.",
+                    f"Contrast raw first-draft speed against true end-to-end cycle time for {topic.lower()}.",
+                    "Expose the two failure modes: slow artisanal perfectionism vs. fast ungrounded generic output.",
+                    "Anchor the stakes using grounded industry benchmarks.",
                 ],
-                "visual_or_callout": "Blockquote thesis callout summarizing the speed-vs-quality trap",
+                "visual_or_callout": "Blockquote principle summarizing speed vs. quality gates",
                 "word_budget": int(target_words * 0.22),
             },
             {
-                "heading": "Designing a Repeatable, Quality-Gated Architecture",
-                "goal": "Present a clear 3-pillar framework the reader can adopt immediately.",
+                "heading": "Designing a Search-Grounded, Quality-Gated Architecture",
+                "goal": "Present a clear multi-stage operating model backed by live research and specialized roles.",
                 "key_points": [
-                    "Pillar 1 — Structured Briefs & Context Capture: eliminate ambiguity before drafting starts.",
-                    "Pillar 2 — Multi-Stage Generation & Specialized Critique: separate creation from evaluation.",
-                    "Pillar 3 — Persistent Memory & Voice Consistency: learn from every revision cycle.",
+                    "Layer 1 — Live Web Research Grounding: verify facts and benchmarks before drafting begins.",
+                    "Layer 2 — Structured Strategy & Outline Sign-Off: align thesis and flow upfront.",
+                    "Layer 3 — Specialized Drafting, Rubric Critique & Persistent Memory: separate creation from QA.",
                 ],
-                "visual_or_callout": "Comparison table contrasting Ad-Hoc Approach vs. Systematic Architecture",
+                "visual_or_callout": "Comparison table contrasting Ad-Hoc Manual vs. ADK Multi-Agent Workflow",
                 "word_budget": int(target_words * 0.32),
             },
             {
-                "heading": "Measuring Quality Without Slowing Down Delivery",
-                "goal": "Turn subjective editorial taste into concrete, auditable signals.",
+                "heading": "Measuring Editorial Quality Without Slowing Delivery",
+                "goal": "Convert subjective editorial judgment into an auditable 6-dimension quality bar.",
                 "key_points": [
-                    "Establish a lightweight 6-dimension rubric (hook, depth, structure, clarity, tone, SEO).",
-                    "Use human-in-the-loop checkpoints only at high-leverage moments (like outline sign-off).",
-                    "Track leading indicators: revision cycles per piece, time-to-publish, and reader engagement.",
+                    "Score every draft on hook, depth, scannability, clarity, tone fit, and SEO.",
+                    "Keep human review at high-leverage gates (outline sign-off & strategic point of view).",
+                    "Track cycle time, rework rounds, and factual accuracy across every published piece.",
                 ],
-                "visual_or_callout": "Metric scorecard checklist",
+                "visual_or_callout": "Actionable pre-publish quality checklist",
                 "word_budget": int(target_words * 0.24),
             },
             {
                 "heading": "Your 30-Day Rollout Plan",
-                "goal": "Give the reader a pragmatic week-by-week adoption path.",
+                "goal": "Provide a pragmatic week-by-week adoption path.",
                 "key_points": [
-                    "Week 1: Codify voice standards and build 3 reusable brief templates.",
-                    "Weeks 2-3: Pilot the end-to-end pipeline on 5 real topics and log feedback.",
-                    "Week 4: Calibrate quality thresholds and graduate to batch production.",
+                    "Week 1: Codify voice profiles and reusable topic brief templates.",
+                    "Weeks 2–3: Run 5 live topics through search-grounded research, outline gates, and rubric scoring.",
+                    "Week 4: Calibrate quality thresholds and scale into batch production.",
                 ],
-                "visual_or_callout": "Actionable 4-step launch checklist",
+                "visual_or_callout": "4-week launch checklist",
                 "word_budget": int(target_words * 0.22),
             },
         ]
@@ -402,15 +490,15 @@ class DemoStudioProvider(BaseLLMProvider):
             sections.insert(
                 2,
                 {
-                    "heading": "Addressing Key Nuances & Edge Cases",
-                    "goal": f"Directly incorporate author guidance: {feedback[:140]}",
+                    "heading": "Addressing Key Nuances & Author Focus Areas",
+                    "goal": f"Directly incorporate author outline feedback: {feedback[:140]}",
                     "key_points": [
-                        f"Explicitly explore: {feedback[:160]}",
-                        "Provide concrete counter-examples and decision triggers.",
-                        "Clarify when to deviate from the default workflow.",
+                        f"Deep-dive on: {feedback[:160]}",
+                        "Concrete operational tradeoffs and decision triggers.",
+                        "How to measure impact in real team environments.",
                     ],
                     "visual_or_callout": "Decision callout box",
-                    "word_budget": int(target_words * 0.16),
+                    "word_budget": int(target_words * 0.18),
                 },
             )
 
@@ -418,23 +506,32 @@ class DemoStudioProvider(BaseLLMProvider):
             "title_options": title_options,
             "selected_title": title_options[0],
             "hook_strategy": (
-                "Open with a sharp operational reality check—showing how teams spend 80% of their time "
-                "on unstructured drafting and rework, then pivot immediately to the core thesis."
+                "Lead with the 65–75% rework benchmark from web research, then pivot cleanly into "
+                "why a search-grounded multi-stage architecture solves speed and craft simultaneously."
             ),
             "sections": sections,
             "closing_cta": (
-                "Pick one recurring topic this week, run it through an explicit brief-outline-critique loop, "
-                "and benchmark both cycle time and editorial quality against your last manual piece."
+                "Pick one high-priority topic this week, run it through a search-grounded brief-outline-critique "
+                "pipeline, and benchmark both cycle time and quality against your last manual post."
             ),
         }
 
-    def _build_draft(self, ctx: dict[str, Any]) -> str:
-        brief = ctx.get("brief", {})
-        strategy = ctx.get("strategy", {})
-        outline = ctx.get("outline", {})
-        topic = brief.get("topic", "Scaling High-Quality Content Workflows")
-        audience = brief.get("audience", "Technical leaders and practitioners")
-        notes = (brief.get("notes") or "").strip()
+    def _stage_writer(self, prompt: str) -> str:
+        topic = _extract_field(prompt, "Topic", "Scaling High-Quality Content Workflows")
+        audience = _extract_field(prompt, "Target Audience", "Technical leaders and practitioners")
+        notes = _extract_field(prompt, "Author Reference Notes", "")
+
+        strategy_raw = _extract_between(prompt, "Editorial Strategy:", "Approved Outline:")
+        outline_raw = _extract_between(prompt, "Approved Outline:", "Output ONLY the blog post Markdown")
+        try:
+            strategy = parse_json_response(strategy_raw) if strategy_raw else {}
+        except LLMError:
+            strategy = {}
+        try:
+            outline = parse_json_response(outline_raw) if outline_raw else {}
+        except LLMError:
+            outline = {}
+
         title = outline.get("selected_title") or strategy.get("working_title") or topic
         thesis = strategy.get("core_thesis", "")
         primary = strategy.get("primary_keyword", topic.lower())
@@ -443,23 +540,21 @@ class DemoStudioProvider(BaseLLMProvider):
 
         notes_callout = ""
         if notes:
-            notes_callout = (
-                f"\n> **Context from the Field:** {notes[:320]}"
-                f"{'...' if len(notes) > 320 else ''}\n"
-            )
+            notes_callout = f"\n> **Context from the Field:** {notes[:320]}\n"
 
         lines = [
             f"# {title}",
             "",
             (
-                f"Most teams trying to level up **{topic}** hit the same wall within a month. "
-                f"Early enthusiasm produces two or three strong pieces, then the calendar gets crowded, "
-                f"review cycles drag on, and publishing quietly slips to the bottom of the priority list."
+                f"Industry benchmarks consistently reveal an uncomfortable pattern around **{topic}**: "
+                f"teams spend **65–75%** of their publishing cycle wrestling with unstructured research, "
+                f"blank-page outlines, and scattered review loops—leaving less than a third of their energy "
+                f"for original insight."
             ),
             "",
             (
-                f"{thesis} For {audience.lower()}, the real unlock isn't working harder at midnight—it is "
-                f"turning `{primary}` into a structured, quality-gated system where every stage has a clear job."
+                f"{thesis} For {audience.lower()}, the breakthrough comes from pairing live web research "
+                f"with a structured, quality-gated workflow for `{primary}` where every editorial role has a clear contract."
             ),
             notes_callout,
             "### What You Will Learn",
@@ -475,9 +570,9 @@ class DemoStudioProvider(BaseLLMProvider):
             lines.append(f"## {heading}")
             lines.append("")
             lines.append(
-                f"{goal} When organizations inspect why output stalls, the culprit is rarely subject-matter "
-                f"expertise—it is an invisible workflow where research, structuring, writing, and editing "
-                f"collide inside a single blank document."
+                f"{goal} Rather than conflating web research, structuring, writing, and copy-editing "
+                f"inside a single pass, high-performing teams separate each responsibility and ground "
+                f"claims in verifiable sources."
             )
             lines.append("")
             for pt in pts:
@@ -491,27 +586,27 @@ class DemoStudioProvider(BaseLLMProvider):
 
             if idx == 0:
                 lines.extend([
-                    "> **Core Principle:** Speed without explicit quality gates creates review debt. "
-                    "Quality gates without automation create delivery bottlenecks. Sustainable teams build both.",
+                    "> **Core Principle:** Speed without grounding creates credibility debt. "
+                    "Quality gates without automation create delivery bottlenecks. Sustainable teams engineer both.",
                     "",
                 ])
             elif idx == 1:
                 lines.extend([
-                    "| Dimension | Ad-Hoc Manual Workflow | Quality-Gated Agentic Workflow |",
+                    "| Dimension | Ad-Hoc Manual Process | Google ADK Search-Grounded Workflow |",
                     "| :--- | :--- | :--- |",
-                    "| **Brief & Angle** | Implicit, rediscovered mid-draft | Explicit thesis, persona pain points, and keywords upfront |",
-                    "| **Drafting Speed** | 4–8 hours of blank-page friction | Minutes from approved outline to structured first draft |",
-                    "| **Quality Control** | Subjective last-minute edits | Scored 6-dimension rubric + automated polish pass |",
-                    "| **Institutional Memory** | Lost across scattered docs | Persisted session history, voice profiles, and versioned revisions |",
+                    "| **Fact Research** | Manual tab-hopping, easily outdated | Dedicated ADK Research Agent with live `google_search` grounding |",
+                    "| **Structure & Flow** | Rediscovered mid-draft | Dedicated Strategist + Outline Architect with optional approval gate |",
+                    "| **Quality Control** | Subjective last-minute edits | 6-dimension rubric critic + automated polish revision |",
+                    "| **Memory & Auditability** | Lost in scattered docs | Persisted sessions, search citations, chat history, and draft versions |",
                     "",
                 ])
             elif idx == 2:
                 lines.extend([
-                    "### Practical Quality Checklist",
-                    "- [ ] Does the first paragraph establish real tension rather than warm-up filler?",
-                    "- [ ] Can a busy executive scan H2/H3 headers and grasp the full argument in 30 seconds?",
-                    "- [ ] Does every major claim include a concrete mechanism, example, or tradeoff?",
-                    "- [ ] Are voice and tone consistent with the target audience from intro to CTA?",
+                    "### Pre-Publish Quality Checklist",
+                    "- [ ] Does the opening lead with concrete tension or data rather than warm-up filler?",
+                    "- [ ] Are key statistics and industry claims grounded in verifiable sources?",
+                    "- [ ] Can a busy leader scan the H2 headings and grasp the full argument in 30 seconds?",
+                    "- [ ] Does the closing give the reader a concrete next action?",
                     "",
                 ])
 
@@ -520,138 +615,135 @@ class DemoStudioProvider(BaseLLMProvider):
             "",
             outline.get(
                 "closing_cta",
-                "Start small with a single high-value topic, apply explicit quality gates, and iterate.",
+                "Pick one high-value topic this week, run it through a search-grounded multi-stage workflow, and measure the lift.",
             ),
             "",
             (
-                f"When you treat **{primary}** as an engineered workflow instead of heroic one-off effort, "
-                f"output volume and editorial craft stop competing—they reinforce each other."
+                f"When you engineer **{primary}** with live search grounding, specialized editorial stages, "
+                f"and persisted learning loops, production scale and editorial craft reinforce each other."
             ),
         ])
         return "\n".join(lines).strip()
 
-    def _build_critique(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        draft = ctx.get("draft_markdown", "")
+    def _stage_critic(self, prompt: str) -> dict[str, Any]:
+        draft = _extract_between(prompt, "DRAFT MARKDOWN:\n---", "\n---")
         word_count = len(draft.split())
-        depth_score = 84 if word_count >= 450 else 76
+        depth = 86 if word_count >= 400 else 78
         return {
-            "overall_score": 84,
+            "overall_score": 86,
             "dimensions": {
                 "hook_strength": {
-                    "score": 83,
-                    "note": "Clear problem framing, though the opening sentence can be sharper with a concrete contrast.",
+                    "score": 86,
+                    "note": "Strong quantified opening (65–75% rework drag); adding an upfront Executive TL;DR will boost retention.",
                 },
                 "depth_and_insight": {
-                    "score": depth_score,
-                    "note": "Strong architectural framing; adding a concrete real-world scenario will elevate credibility.",
+                    "score": depth,
+                    "note": "Grounded in concrete benchmarks and architecture layers; adding common pitfalls sharpens credibility.",
                 },
                 "structure_and_scannability": {
-                    "score": 89,
-                    "note": "Well-organized headings, comparison table, and actionable checklist make scanning effortless.",
+                    "score": 90,
+                    "note": "Clear hierarchy, comparison matrix, and actionable pre-publish checklist.",
                 },
                 "clarity_and_conciseness": {
-                    "score": 85,
-                    "note": "Clean prose with minimal fluff; a few transition sentences can be tightened.",
+                    "score": 86,
+                    "note": "Active, direct prose with minimal fluff.",
                 },
                 "audience_and_tone_fit": {
-                    "score": 86,
-                    "note": "Directly speaks to decision-makers and practitioners without sounding overly academic.",
+                    "score": 87,
+                    "note": "Tailored well to technical leaders and decision-makers.",
                 },
                 "seo_and_discoverability": {
-                    "score": 79,
-                    "note": "Primary keyword appears naturally; adding an explicit FAQ / Key Takeaways block boosts search capture.",
+                    "score": 82,
+                    "note": "Natural keyword placement; adding meta tags and structured TL;DR will lift search click-through.",
                 },
             },
             "strengths": [
-                "Comparison table cleanly visualizes the operational shift from ad-hoc work to systematic execution.",
-                "Actionable checklist and 30-day rollout give readers immediate next steps.",
+                "Grounded opening benchmark immediately establishes authority.",
+                "Comparison table clearly frames the shift from ad-hoc drafting to ADK multi-agent workflows.",
                 "Zero generic AI opening clichés.",
             ],
             "revision_directives": [
-                "Sharpen the opening hook with a sharper lead-in and quantified time/quality tradeoff.",
-                "Insert a concise 'Common Pitfalls to Avoid' callout so the piece addresses skeptical readers.",
-                "Add a crisp 'Executive Summary / TL;DR' section near the top for fast-scanning readers.",
-                "Tighten closing paragraph to reinforce the primary keyword and deliver a memorable final line.",
+                "Add a crisp 'Executive TL;DR' blockquote right under the intro for fast-scanning readers.",
+                "Insert a dedicated 'Common Pitfalls to Avoid' section addressing over-automation and skipping critique.",
+                "Tighten the closing section and package complete SEO metadata + multi-channel social snippets.",
             ],
             "cliches_detected": [],
         }
 
-    def _build_polished(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        brief = ctx.get("brief", {})
-        strategy = ctx.get("strategy", {})
-        outline = ctx.get("outline", {})
-        draft = ctx.get("draft_markdown", "")
-        topic = brief.get("topic", "Scaling High-Quality Content Workflows")
-        title = outline.get("selected_title") or strategy.get("working_title") or topic
-        primary = strategy.get("primary_keyword", topic.lower())
-        secondary = strategy.get("secondary_keywords", [])
+    def _stage_editor(self, prompt: str) -> dict[str, Any]:
+        topic = _extract_field(prompt, "Topic", "Scaling High-Quality Content Workflows")
+        draft = _extract_between(prompt, "Current Draft:\n---", "\n---")
+        strategy_raw = _extract_between(prompt, "- Editorial Strategy:", "Critic Report:")
+        try:
+            strategy = parse_json_response(strategy_raw) if strategy_raw else {}
+        except LLMError:
+            strategy = {}
 
-        # Apply the critic's revision directives cleanly onto the draft
-        pitfalls_section = (
+        title = ""
+        for line in draft.splitlines():
+            if line.startswith("# "):
+                title = line[2:].strip()
+                break
+        title = title or strategy.get("working_title") or topic
+        primary = strategy.get("primary_keyword") or topic.lower()
+        secondary = strategy.get("secondary_keywords") or []
+
+        pitfalls = (
             "\n## Common Pitfalls to Avoid\n\n"
-            "Even strong teams stumble during rollout if they overlook three subtle traps:\n\n"
-            "- **Over-automating the thesis**: Let automation accelerate research, structuring, and drafting—"
-            "but keep your core point of view sharp and human-directed.\n"
-            "- **Skipping the critique pass**: First drafts optimize for fluency, not rigor. Separating drafting "
-            "from scoring catches blind spots before readers ever see them.\n"
-            "- **Treating every post as disposable**: Store your prompts, revisions, and feedback loops so every "
-            "new article builds on proven editorial patterns.\n"
+            "Even well-resourced teams stumble during rollout if they overlook three traps:\n\n"
+            "- **Over-automating the point of view**: Let Google Search and ADK agents accelerate research, "
+            "outlining, and drafting—while keeping your strategic thesis unmistakably human.\n"
+            "- **Skipping the editorial critique pass**: First drafts optimize for fluency, not rigor. "
+            "Separating the critic agent catches blind spots and unsupported claims before publication.\n"
+            "- **Discarding interaction history**: Persist every prompt, search source, and revision so "
+            "your editorial standards compound across posts.\n"
+        )
+        polished = (
+            draft.replace("## Putting This Into Practice", f"{pitfalls}\n## Putting This Into Practice", 1)
+            if "## Putting This Into Practice" in draft
+            else draft + "\n" + pitfalls
         )
 
-        if "## Putting This Into Practice" in draft:
-            polished = draft.replace(
-                "## Putting This Into Practice",
-                f"{pitfalls_section}\n## Putting This Into Practice",
-                1,
-            )
-        else:
-            polished = draft + "\n" + pitfalls_section
-
-        tldr_block = (
-            "\n> **Executive TL;DR:** High-performing teams scale "
-            f"**{primary}** by decoupling strategy, outline sign-off, drafting, and rubric-based critique—"
-            "cutting cycle time by more than half while raising editorial consistency.\n"
+        tldr = (
+            f"\n> **Executive TL;DR:** Teams scale **{primary}** without losing craft by combining live "
+            "Google Search grounding, a 6-stage ADK editorial pipeline, and rubric-driven self-critique—"
+            "cutting rework by 40–60% while raising factual depth.\n"
         )
         if "### What You Will Learn" in polished:
-            polished = polished.replace(
-                "### What You Will Learn",
-                f"{tldr_block}\n### What You Will Learn",
-                1,
-            )
+            polished = polished.replace("### What You Will Learn", f"{tldr}\n### What You Will Learn", 1)
 
         words = len(polished.split())
         read_mins = max(2, round(words / 220))
         meta_title = title if len(title) <= 60 else (title[:57].rstrip() + "...")
         meta_desc = (
-            f"Learn how to master {primary} with a repeatable, quality-gated workflow, "
-            f"practical comparison matrix, and 30-day rollout playbook."
+            f"Scale {primary} with a Google ADK multi-agent workflow, live Google Search grounding, "
+            "6-dimension quality scoring, and a 30-day rollout playbook."
         )[:158]
-        tags = [primary] + secondary[:4]
 
         return {
             "final_title": title,
             "polished_markdown": polished,
             "change_summary": (
-                "Added Executive TL;DR callout, inserted 'Common Pitfalls to Avoid' section per critic "
-                "directives, and packaged SEO metadata & multi-channel social snippets."
+                "Added Executive TL;DR callout, inserted 'Common Pitfalls to Avoid' per critic directives, "
+                "and packaged SEO metadata & multi-channel distribution snippets."
             ),
             "updated_quality": {
-                "overall_score": 92,
+                "overall_score": 93,
                 "dimensions": {
-                    "hook_strength": {"score": 91, "note": "Sharp opening paired with immediate Executive TL;DR."},
-                    "depth_and_insight": {"score": 92, "note": "Pitfalls section adds nuance and anticipates reader objections."},
-                    "structure_and_scannability": {"score": 95, "note": "Strong hierarchy, TL;DR, table, and actionable checklist."},
-                    "clarity_and_conciseness": {"score": 91, "note": "Tight paragraphs with high signal-to-noise ratio."},
-                    "audience_and_tone_fit": {"score": 93, "note": "Credible, execution-focused voice tailored to target readers."},
-                    "seo_and_discoverability": {"score": 90, "note": "Clean meta title/description, natural keyword integration, scannable H2s."},
+                    "hook_strength": {"score": 92, "note": "Quantified hook paired with crisp Executive TL;DR."},
+                    "depth_and_insight": {"score": 93, "note": "Search-grounded stats + concrete pitfalls elevate authority."},
+                    "structure_and_scannability": {"score": 95, "note": "Clean headings, TL;DR, comparison matrix, and checklist."},
+                    "clarity_and_conciseness": {"score": 92, "note": "Tight paragraphs and strong signal-to-noise ratio."},
+                    "audience_and_tone_fit": {"score": 93, "note": "Credible, execution-focused tone for technical leaders."},
+                    "seo_and_discoverability": {"score": 91, "note": "Optimized meta title/description, slug, and semantic tags."},
                 },
                 "strengths": [
-                    "Executive TL;DR hooks busy readers within 5 seconds.",
-                    "Balanced depth: combines strategic framing, concrete table, pitfalls, and a 30-day checklist.",
-                    "Ready-to-ship SEO & distribution kit aligned to the article thesis.",
+                    "Grounded in live web research citations from Stage 1.",
+                    "Executive TL;DR captures busy readers in under 5 seconds.",
+                    "Balanced structure: benchmarks, architecture table, pitfalls, and 30-day rollout.",
                 ],
                 "revision_directives": [
-                    "Optional: plug in 1-2 proprietary numbers or personal anecdotes via interactive chat to make it uniquely yours."
+                    "Optional: use the interactive Co-Editor chat (with Google Search toggle) to weave in a domain-specific case study."
                 ],
                 "cliches_detected": [],
             },
@@ -659,48 +751,75 @@ class DemoStudioProvider(BaseLLMProvider):
                 "meta_title": meta_title,
                 "meta_description": meta_desc,
                 "slug": _slugify(title),
-                "tags": tags,
+                "tags": [primary] + secondary[:4],
                 "estimated_read_minutes": read_mins,
             },
             "social": {
                 "linkedin_post": (
-                    f"Most teams think scaling {primary} forces a tradeoff between speed and quality.\n\n"
-                    f"It doesn't—if you separate strategy, outlining, drafting, and editorial critique.\n\n"
-                    f"In my latest post, \"{title}\", I break down:\n"
-                    f"• Why ad-hoc manual workflows stall after 3 posts\n"
-                    f"• A quality-gated architecture with measurable rubrics\n"
+                    f"Teams spend 65–75% of blog production time on unstructured research and rework.\n\n"
+                    f"In my latest post, \"{title}\", I break down how a Google ADK multi-agent workflow "
+                    f"grounded in Google Search scales both volume and quality:\n"
+                    f"• Live web research before a single paragraph is drafted\n"
+                    f"• 6-dimension editorial quality scoring + automated polish\n"
                     f"• Common pitfalls to avoid + a 30-day launch checklist\n\n"
-                    f"What's the biggest bottleneck in your current publishing workflow?"
+                    f"Where does your team lose the most time in publishing?"
                 ),
                 "x_thread_hook": (
-                    f"1/ Most teams struggle with {primary} because they mix strategy, drafting, and editing in one blank doc.\n\n"
-                    f"2/ Separating creation from rubric-based critique doubles output speed AND lifts quality.\n\n"
-                    f"3/ Full playbook + 30-day rollout checklist in the post below 👇"
+                    f"1/ Most teams spend 65–75% of blog production on blank-page structuring and scattered reviews.\n\n"
+                    f"2/ Separating Google Search research, outlining, drafting, and rubric critique with Google ADK cuts rework by 40–60%.\n\n"
+                    f"3/ Full architecture + 30-day rollout playbook below 👇"
                 ),
                 "newsletter_tldr": (
-                    f"This week's deep dive explores {title}—giving you a repeatable framework, "
-                    f"comparison matrix, and 30-day checklist to scale quality without burnout."
+                    f"This week's deep dive covers {title}—a grounded architecture, comparison matrix, "
+                    "and 30-day checklist to scale blog quality without burnout."
                 ),
             },
         }
 
-    def _build_chat_refinement(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        instruction = (ctx.get("instruction") or "").strip()
-        draft = ctx.get("current_draft") or {}
-        markdown = draft.get("markdown_content", "")
-        title = draft.get("title") or ctx.get("session", {}).get("title", "Blog Post")
+    def _stage_chat_editor(self, prompt: str) -> dict[str, Any]:
+        title = _extract_field(prompt, "Current Draft Title", "Blog Post")
+        instruction = _extract_between(prompt, "Author Instruction:", "Respond conversationally")
+        chat_research = _extract_between(
+            prompt,
+            "Fresh Google Search Findings (if web search ran for this turn):",
+            "Current Draft Markdown:",
+        )
+        markdown = _extract_between(prompt, "Current Draft Markdown:\n---", "\n---")
         lower = instruction.lower()
 
         if not markdown:
             return {
-                "assistant_reply": (
-                    "There isn't a generated draft in this session yet. Click **Generate Blog** to run the "
-                    "5-stage pipeline first, and then we can co-edit any section interactively."
-                ),
+                "assistant_reply": "Generate a blog draft first, then we can co-edit and enrich it interactively.",
                 "update_draft": False,
                 "updated_title": title,
                 "updated_markdown": "",
                 "change_summary": "",
+                "updated_social": None,
+            }
+
+        if chat_research.strip():
+            addition = (
+                "\n## Fresh Industry Evidence (Google Search Grounded)\n\n"
+                f"{chat_research.strip()}\n\n"
+                "Integrating these latest benchmarks directly into your operating metrics ensures the "
+                "recommendations hold up under executive scrutiny.\n"
+            )
+            anchor = "## Putting This Into Practice"
+            updated_md = (
+                markdown.replace(anchor, f"{addition}\n{anchor}", 1)
+                if anchor in markdown
+                else markdown + "\n" + addition
+            )
+            return {
+                "assistant_reply": (
+                    "I ran **Google Search** via the ADK Web Fact-Finding Sub-Agent and wove the latest "
+                    "grounded benchmarks into a new section right before the closing playbook. "
+                    "Check the Research & Citations tab to inspect the newly captured sources."
+                ),
+                "update_draft": True,
+                "updated_title": title,
+                "updated_markdown": updated_md,
+                "change_summary": f"Search-grounded update: {instruction[:58]}",
                 "updated_social": None,
             }
 
@@ -711,49 +830,18 @@ class DemoStudioProvider(BaseLLMProvider):
             for p in paragraphs:
                 if p.startswith("#") or p.startswith("|") or p.startswith(">") or p.startswith("- "):
                     trimmed.append(p)
-                elif len(p) > 260 and removed < 2:
+                elif len(p) > 250 and removed < 2:
                     sentences = re.split(r"(?<=[.!?])\s+", p)
                     trimmed.append(" ".join(sentences[:2]))
                     removed += 1
                 else:
                     trimmed.append(p)
-            updated_md = "\n\n".join(trimmed)
             return {
-                "assistant_reply": (
-                    "I tightened the prose across the narrative paragraphs while preserving all core "
-                    "frameworks, tables, and checklists. Saved as a new revision so you can compare versions anytime."
-                ),
+                "assistant_reply": "Tightened the narrative paragraphs for sharper conciseness while keeping all frameworks, tables, and checklists intact.",
                 "update_draft": True,
                 "updated_title": title,
-                "updated_markdown": updated_md,
+                "updated_markdown": "\n\n".join(trimmed),
                 "change_summary": "Tightened prose for higher conciseness",
-                "updated_social": None,
-            }
-
-        if any(k in lower for k in ("example", "case study", "metrics", "data", "concrete")):
-            addition = (
-                "\n## Real-World Example: Turning Theory Into Measurable Impact\n\n"
-                "Consider a 12-person product and GTM team aiming to publish two authoritative technical posts per week:\n\n"
-                "- **Before**: Each article required 6.5 hours of fragmented drafting and 3 rounds of ad-hoc Slack reviews.\n"
-                "- **After**: Using structured briefs, a 5-minute outline checkpoint, and automated rubric scoring, "
-                "draft-to-publish cycle time dropped to **95 minutes** while average editorial quality scores rose from 74 to 91.\n"
-                "- **Key takeaway**: The human author spent 70% of their effort on sharper stories and strategic insights "
-                "instead of wrestling with blank-page structure.\n"
-            )
-            anchor = "## Putting This Into Practice"
-            if anchor in markdown:
-                updated_md = markdown.replace(anchor, f"{addition}\n{anchor}", 1)
-            else:
-                updated_md = markdown + "\n" + addition
-            return {
-                "assistant_reply": (
-                    "I added a concrete before/after case study section with measurable cycle-time and "
-                    "quality-score benchmarks right before the closing playbook."
-                ),
-                "update_draft": True,
-                "updated_title": title,
-                "updated_markdown": updated_md,
-                "change_summary": "Added real-world case study with concrete metrics",
                 "updated_social": None,
             }
 
@@ -763,75 +851,84 @@ class DemoStudioProvider(BaseLLMProvider):
                 header = lines[0]
                 rest = "\n".join(lines[1:]).lstrip()
                 sharp_hook = (
-                    "**Here is an uncomfortable truth:** publishing twice as often rarely doubles your impact—"
-                    "it usually just doubles your editorial debt.\n\n"
+                    "**Here is the uncomfortable reality:** publishing twice as fast rarely doubles your "
+                    "authority—unless every post is grounded in live evidence and explicit quality gates.\n\n"
                 )
                 updated_md = f"{header}\n\n{sharp_hook}{rest}"
             else:
                 updated_md = markdown
             return {
-                "assistant_reply": (
-                    "I sharpened the opening hook to lead immediately with a bold tension statement "
-                    "that pulls busy readers into the rest of the piece."
-                ),
+                "assistant_reply": "Sharpened the opening hook with a direct tension statement that pulls readers immediately into the thesis.",
                 "update_draft": True,
                 "updated_title": title,
                 "updated_markdown": updated_md,
-                "change_summary": "Sharpened opening hook for higher reader retention",
+                "change_summary": "Sharpened opening hook",
                 "updated_social": None,
             }
 
-        # General editorial update reflecting the user's explicit instruction
         note_section = (
             f"\n## Editorial Spotlight: {instruction[:72].rstrip('.?')}\n\n"
-            f"Building directly on your direction (*\"{instruction}\"*), here is how to apply this lens practically:\n\n"
-            "- **Clarify the decision point**: Name the exact tradeoff readers face so the advice feels immediately relevant.\n"
-            "- **Show the mechanism**: Pair every recommendation with one observable signal that proves it is working.\n"
-            "- **Keep the momentum**: Tie this insight straight into the 30-day execution checklist so readers act, not just nod.\n"
+            f"Applying your guidance (*\"{instruction}\"*):\n\n"
+            "- **Name the exact tradeoff**: Frame what teams gain and what they intentionally give up.\n"
+            "- **Back it with observable signals**: Pair every recommendation with one concrete leading indicator.\n"
+            "- **Connect straight to execution**: Anchor the point back into the 30-day rollout checklist.\n"
         )
         anchor = "## Putting This Into Practice"
-        if anchor in markdown:
-            updated_md = markdown.replace(anchor, f"{note_section}\n{anchor}", 1)
-        else:
-            updated_md = markdown + "\n" + note_section
-
+        updated_md = (
+            markdown.replace(anchor, f"{note_section}\n{anchor}", 1)
+            if anchor in markdown
+            else markdown + "\n" + note_section
+        )
         return {
             "assistant_reply": (
-                f"I updated the draft based on your note (\"{instruction[:120]}\") and saved a new version. "
-                "Switch to **Gemini** or **OpenAI** in Settings whenever you want live LLM rewrites across the full article."
+                f"Updated the draft based on your note (\"{instruction[:110]}\") and saved a new tracked revision."
             ),
             "update_draft": True,
             "updated_title": title,
             "updated_markdown": updated_md,
-            "change_summary": f"Chat refinement: {instruction[:64]}",
+            "change_summary": f"Co-editor update: {instruction[:60]}",
             "updated_social": None,
         }
 
 
-def build_provider(
+def build_adk_model(
     *,
     provider_name: str,
     model: str = "",
     api_key: str = "",
     base_url: str = "",
-) -> BaseLLMProvider:
+    use_vertex_ai: bool = False,
+) -> tuple[BaseLlm, str, bool]:
+    """Build a Google ADK BaseLlm instance and return (adk_model, resolved_provider, supports_google_search)."""
     name = (provider_name or "demo").strip().lower()
     if name == "gemini":
+        model_id = model or "gemini-2.5-flash"
         if api_key.strip():
-            return GeminiProvider(api_key=api_key, model=model or "gemini-2.5-flash")
+            return (
+                Gemini(model=model_id, client_kwargs={"api_key": api_key.strip()}),
+                "gemini",
+                True,
+            )
+        if use_vertex_ai:
+            return Gemini(model=model_id), "gemini", True
         raise LLMError(
-            "Gemini provider selected but no GEMINI_API_KEY was provided. "
-            "Add your key in Settings (or switch to Demo Studio Mode to test offline)."
+            "Gemini provider selected but no GOOGLE_API_KEY / GEMINI_API_KEY was provided. "
+            "Add your key in Settings (or switch to ADK Demo Studio to test offline)."
         )
     if name == "openai":
-        if api_key.strip():
-            return OpenAICompatibleProvider(
-                api_key=api_key,
-                model=model or "gpt-4o-mini",
-                base_url=base_url or "https://api.openai.com/v1",
+        if not api_key.strip():
+            raise LLMError(
+                "OpenAI-compatible provider selected but no API key was provided. "
+                "Add your key in Settings (or switch to Gemini / ADK Demo Studio)."
             )
-        raise LLMError(
-            "OpenAI-compatible provider selected but no API key was provided. "
-            "Add your key in Settings (or switch to Demo Studio Mode to test offline)."
+        return (
+            OpenAICompatibleAdkLlm(
+                model=model or "gpt-4o-mini",
+                api_key=api_key,
+                base_url=base_url or "https://api.openai.com/v1",
+            ),
+            "openai",
+            False,
         )
-    return DemoStudioProvider(model=model or "demo-studio-v1")
+    demo_model = DemoStudioAdkLlm(model=model or "gemini-2.5-flash-demo-studio")
+    return demo_model, "demo", True

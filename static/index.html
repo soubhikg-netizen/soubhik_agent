@@ -19,7 +19,7 @@
           <div class="brand-mark" aria-hidden="true">B</div>
           <div class="brand-text">
             <span class="brand-name">BlogCraft</span>
-            <span class="brand-sub">Automated Writer Agent</span>
+            <span class="brand-sub">Google ADK · Search Grounded</span>
           </div>
         </div>
         <button class="btn btn-primary btn-block" id="btn-new-blog" type="button">
@@ -96,27 +96,31 @@
         </div>
       </header>
 
-      <!-- 5-Stage Pipeline Tracker -->
-      <section class="pipeline-bar" id="pipeline-bar" aria-label="Agent Pipeline Progress" hidden>
+      <!-- 6-Stage Google ADK Pipeline Tracker -->
+      <section class="pipeline-bar" id="pipeline-bar" aria-label="Google ADK Agent Pipeline Progress" hidden>
         <ol class="pipeline-steps" id="pipeline-steps">
-          <li class="pipeline-step" data-stage="strategist">
+          <li class="pipeline-step" data-stage="research">
             <span class="step-index">1</span>
+            <span class="step-name">Web Search</span>
+          </li>
+          <li class="pipeline-step" data-stage="strategist">
+            <span class="step-index">2</span>
             <span class="step-name">Strategist</span>
           </li>
           <li class="pipeline-step" data-stage="architect">
-            <span class="step-index">2</span>
+            <span class="step-index">3</span>
             <span class="step-name">Outline</span>
           </li>
           <li class="pipeline-step" data-stage="writer">
-            <span class="step-index">3</span>
+            <span class="step-index">4</span>
             <span class="step-name">Writer</span>
           </li>
           <li class="pipeline-step" data-stage="critic">
-            <span class="step-index">4</span>
+            <span class="step-index">5</span>
             <span class="step-name">Quality Critic</span>
           </li>
           <li class="pipeline-step" data-stage="editor">
-            <span class="step-index">5</span>
+            <span class="step-index">6</span>
             <span class="step-name">Polish &amp; SEO</span>
           </li>
         </ol>
@@ -128,11 +132,12 @@
         <section class="brief-composer" id="brief-view">
           <div class="composer-card">
             <div class="composer-intro">
-              <h2>Scale your blog production without sacrificing craft</h2>
+              <h2>Scale your blog production with Google ADK &amp; live web grounding</h2>
               <p>
-                Describe your topic once. BlogCraft runs a 5-stage autonomous editorial workflow—strategy,
-                outline architecture, drafting, 6-dimension quality critique, and SEO/social packaging—while
-                storing every prompt, revision, and agent interaction in SQLite.
+                Describe your topic once. BlogCraft orchestrates a 6-stage <strong>Google ADK Workflow</strong>—live
+                <strong>Google Search</strong> research, editorial strategy, outline architecture, drafting,
+                6-dimension quality critique, and SEO/social packaging—storing every ADK event, web citation,
+                revision, and chat turn in SQLite.
               </p>
               <div class="sample-chips" aria-label="Example topics">
                 <span class="chips-label">Try an example:</span>
@@ -204,7 +209,7 @@
               <div class="composer-footer">
                 <label class="checkbox-label">
                   <input type="checkbox" id="brief-pause-outline" />
-                  <span>Pause after Stage 2 (Outline) so I can review &amp; steer before drafting</span>
+                  <span>Pause after Stage 3 (Outline) so I can review search research &amp; steer before drafting</span>
                 </label>
 
                 <button type="submit" class="btn btn-primary btn-lg" id="btn-generate-blog">
@@ -256,8 +261,9 @@
           <div class="canvas-tabs" id="canvas-tabs" role="tablist">
             <button type="button" class="tab-btn active" role="tab" data-tab="preview" aria-selected="true">Article Preview</button>
             <button type="button" class="tab-btn" role="tab" data-tab="editor" aria-selected="false">Markdown Editor</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="research" aria-selected="false">Research &amp; Sources</button>
             <button type="button" class="tab-btn" role="tab" data-tab="quality" aria-selected="false">Quality &amp; SEO Kit</button>
-            <button type="button" class="tab-btn" role="tab" data-tab="trace" aria-selected="false">Agent Trace Log</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="trace" aria-selected="false">ADK Trace Log</button>
           </div>
 
           <!-- Tab Panels -->
@@ -279,6 +285,12 @@
               <button type="button" class="btn btn-primary btn-sm" id="btn-save-manual-draft">Save as New Version</button>
             </div>
             <textarea id="markdown-editor" class="markdown-textarea" spellcheck="true" placeholder="Markdown source will appear here..."></textarea>
+          </div>
+
+          <div class="tab-panel" id="panel-research" hidden>
+            <div class="quality-grid" id="research-panel-content">
+              <div class="empty-state"><p>Google Search queries, grounded web citations, and the ADK Research Agent brief will appear here.</p></div>
+            </div>
           </div>
 
           <div class="tab-panel" id="panel-quality" hidden>
@@ -313,10 +325,17 @@
       </div>
 
       <div class="chat-quick-prompts" id="chat-quick-prompts" hidden>
+        <button type="button" class="quick-chip" data-prompt="Search for the latest 2026 industry benchmarks and weave them into the draft" data-use-search="true">Search 2026 benchmarks</button>
         <button type="button" class="quick-chip" data-prompt="Sharpen the opening hook to make it punchier and more compelling">Sharpen hook</button>
-        <button type="button" class="quick-chip" data-prompt="Add a concrete real-world example with measurable metrics">Add metrics example</button>
         <button type="button" class="quick-chip" data-prompt="Make the article 15% more concise while keeping every core takeaway">Make concise</button>
         <button type="button" class="quick-chip" data-prompt="Strengthen the closing call-to-action for senior decision-makers">Sharpen CTA</button>
+      </div>
+
+      <div class="chat-search-bar" id="chat-search-bar" hidden>
+        <label class="checkbox-label chat-search-toggle">
+          <input type="checkbox" id="chat-use-search" />
+          <span>Force Google Search grounding on next message</span>
+        </label>
       </div>
 
       <form class="chat-composer" id="chat-form">
@@ -341,16 +360,17 @@
       </div>
       <form id="settings-form" class="modal-body">
         <p class="modal-desc">
-          Connect Google Gemini or an OpenAI-compatible model for live AI writing, or use <strong>Demo Studio</strong>
-          for instant offline workflow testing. Keys entered here stay strictly in your browser's local storage and are never committed to Git.
+          Connect <strong>Google Gemini</strong> via Google ADK to enable live <strong>Google Search</strong> grounding,
+          or use <strong>ADK Demo Studio</strong> for instant offline testing. Keys entered here stay strictly in your
+          browser's local storage and are never committed to Git.
         </p>
 
         <div class="field">
-          <label for="setting-provider">LLM Provider</label>
+          <label for="setting-provider">LLM Provider (Google ADK Backend)</label>
           <select id="setting-provider" class="select">
-            <option value="gemini">Google Gemini API</option>
-            <option value="openai">OpenAI-Compatible API</option>
-            <option value="demo">Demo Studio (Offline, No API Key Required)</option>
+            <option value="gemini">Google Gemini (Native ADK + Google Search Tool)</option>
+            <option value="openai">OpenAI-Compatible API (via ADK BaseLlm)</option>
+            <option value="demo">ADK Demo Studio (Offline + Simulated Search Grounding)</option>
           </select>
         </div>
 

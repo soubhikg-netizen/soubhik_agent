@@ -1,40 +1,52 @@
-"""Multi-stage Automated Blog Writer Agent pipeline, interactive refiner, batch runner, and exports."""
+"""Google ADK Runner orchestration for the 6-stage Blog Writer Agent, Co-Editor, Batch Queue & Exports."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import html
 import json
 import queue
 import re
 import threading
+import time
 from typing import Any
 
+from google.adk import Runner
+from google.adk.models.base_llm import BaseLlm
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+
+from blog_agent.agent import (
+    build_chat_refinement_workflow,
+    build_full_blog_workflow,
+    build_planning_workflow,
+    build_production_workflow,
+    create_critic_agent,
+)
 from blog_agent.config import AppConfig
 from blog_agent.llm import (
-    BaseLLMProvider,
     LLMError,
-    build_provider,
+    build_adk_model,
+    extract_grounding_metadata,
     parse_json_response,
-)
-from blog_agent.prompts import (
-    architect_prompts,
-    chat_refiner_prompts,
-    critic_prompts,
-    editor_prompts,
-    strategist_prompts,
-    writer_prompts,
 )
 from blog_agent.storage import BlogStorage
 
 
-PIPELINE_STAGES = [
-    ("strategist", "Editorial Strategist"),
-    ("architect", "Outline Architect"),
-    ("writer", "Long-Form Writer"),
-    ("critic", "Quality Critic"),
-    ("editor", "Managing Editor & SEO"),
-]
+APP_NAME = "soubhik_blog_agent"
+DEFAULT_USER_ID = "blog_author"
+
+AGENT_TO_STAGE: dict[str, tuple[str, str]] = {
+    "research_agent": ("research", "Web Researcher (Google Search)"),
+    "strategist_agent": ("strategist", "Editorial Strategist"),
+    "architect_agent": ("architect", "Outline Architect"),
+    "writer_agent": ("writer", "Long-Form Writer"),
+    "critic_agent": ("critic", "Quality Critic"),
+    "editor_agent": ("editor", "Managing Editor & SEO"),
+    "chat_search_agent": ("chat_search", "Co-Editor Web Search"),
+    "chat_editor_agent": ("chat_refiner", "Interactive Co-Editor"),
+}
 
 
 @dataclass
@@ -53,7 +65,7 @@ class EventBus:
         self._subscribers: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
 
     def subscribe(self, channel: str) -> queue.Queue[dict[str, Any]]:
-        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=250)
         with self._lock:
             self._subscribers.setdefault(channel, []).append(q)
         return q
@@ -79,8 +91,67 @@ class EventBus:
                 pass
 
 
+def _event_node_name(event: Any) -> str:
+    """Resolve the active ADK node/agent name from Event.node_info or Event.author."""
+    node_info = getattr(event, "node_info", None)
+    if node_info and getattr(node_info, "path", None):
+        leaf = node_info.path.split("/")[-1].split("@")[0]
+        if leaf:
+            return leaf
+    return str(getattr(event, "author", "") or "")
+
+
+def _event_text(event: Any) -> str:
+    content = getattr(event, "content", None)
+    if not content or not getattr(content, "parts", None):
+        return ""
+    return "".join(p.text for p in content.parts if getattr(p, "text", None)).strip()
+
+
+def _event_usage(event: Any) -> tuple[int, int]:
+    usage = getattr(event, "usage_metadata", None)
+    if not usage:
+        return 0, 0
+    return (
+        int(getattr(usage, "prompt_token_count", 0) or 0),
+        int(getattr(usage, "candidates_token_count", 0) or 0),
+    )
+
+
+def _merge_research(
+    existing: dict[str, Any] | None,
+    *,
+    summary: str = "",
+    grounding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {
+        "summary": (existing or {}).get("summary", ""),
+        "search_queries": list((existing or {}).get("search_queries", [])),
+        "sources": list((existing or {}).get("sources", [])),
+    }
+    if summary.strip():
+        merged["summary"] = (
+            f"{merged['summary']}\n\n---\n\n{summary.strip()}"
+            if merged["summary"].strip() and summary.strip() not in merged["summary"]
+            else summary.strip()
+        )
+    if grounding:
+        seen_q = set(merged["search_queries"])
+        for q in grounding.get("search_queries", []):
+            if q and q not in seen_q:
+                seen_q.add(q)
+                merged["search_queries"].append(q)
+        seen_u = {s.get("url") for s in merged["sources"]}
+        for src in grounding.get("sources", []):
+            url = src.get("url")
+            if url and url not in seen_u:
+                seen_u.add(url)
+                merged["sources"].append(src)
+    return merged
+
+
 class BlogAgentEngine:
-    """Coordinates the 5-stage blog writer pipeline, chat co-editor, and batch production."""
+    """Executes Google ADK Workflows & LlmAgents via `google.adk.Runner` and persists all interactions."""
 
     def __init__(self, storage: BlogStorage, config: AppConfig) -> None:
         self.storage = storage
@@ -89,24 +160,29 @@ class BlogAgentEngine:
         self._active_sessions: set[str] = set()
         self._active_lock = threading.Lock()
 
-    def resolve_provider(self, overrides: ProviderOverrides | None = None) -> BaseLLMProvider:
+    def resolve_adk_model(
+        self, overrides: ProviderOverrides | None = None
+    ) -> tuple[BaseLlm, str, bool]:
         ov = overrides or ProviderOverrides()
         provider_name = (ov.provider or self.config.default_provider or "demo").strip().lower()
         if provider_name == "gemini":
-            api_key = ov.api_key or self.config.gemini_api_key
-            model = ov.model or self.config.gemini_model
-            return build_provider(provider_name="gemini", model=model, api_key=api_key)
-        if provider_name == "openai":
-            api_key = ov.api_key or self.config.openai_api_key
-            model = ov.model or self.config.openai_model
-            base_url = ov.base_url or self.config.openai_base_url
-            return build_provider(
-                provider_name="openai",
-                model=model,
-                api_key=api_key,
-                base_url=base_url,
+            return build_adk_model(
+                provider_name="gemini",
+                model=ov.model or self.config.gemini_model,
+                api_key=ov.api_key or self.config.gemini_api_key,
+                use_vertex_ai=self.config.use_vertex_ai,
             )
-        return build_provider(provider_name="demo", model=ov.model or "demo-studio-v1")
+        if provider_name == "openai":
+            return build_adk_model(
+                provider_name="openai",
+                model=ov.model or self.config.openai_model,
+                api_key=ov.api_key or self.config.openai_api_key,
+                base_url=ov.base_url or self.config.openai_base_url,
+            )
+        return build_adk_model(
+            provider_name="demo",
+            model=ov.model or "gemini-2.5-flash-demo-studio",
+        )
 
     def is_running(self, session_id: str) -> bool:
         with self._active_lock:
@@ -139,13 +215,38 @@ class BlogAgentEngine:
                 with self._active_lock:
                     self._active_sessions.discard(session_id)
 
-        thread = threading.Thread(target=_worker, daemon=True, name=f"blog-{session_id}")
+        thread = threading.Thread(target=_worker, daemon=True, name=f"adk-blog-{session_id}")
         thread.start()
         return True
 
     def _emit(self, session_id: str, event_type: str, payload: dict[str, Any]) -> None:
-        payload = {"session_id": session_id, **payload}
-        self.events.publish(session_id, event_type, payload)
+        self.events.publish(session_id, event_type, {"session_id": session_id, **payload})
+
+    def _base_state(self, session: dict[str, Any]) -> dict[str, Any]:
+        voice = session.get("voice_profile")
+        voice_guidelines = (
+            f"{voice['name']} — {voice['guidelines']}"
+            if voice
+            else session.get("tone", "Clear, authoritative, and practical")
+        )
+        research = session.get("research") or {}
+        return {
+            "topic": session["topic"],
+            "audience": session["audience"],
+            "blog_type": session["blog_type"],
+            "target_words": session["target_words"],
+            "voice_guidelines": voice_guidelines,
+            "keywords": session.get("keywords", ""),
+            "notes": session.get("notes", ""),
+            "outline_feedback": "",
+            "research_brief": research.get("summary", ""),
+            "strategy": json.dumps(session["strategy"], indent=2)
+            if session.get("strategy")
+            else "",
+            "outline": json.dumps(session["outline"], indent=2)
+            if session.get("outline")
+            else "",
+        }
 
     def run_pipeline(
         self,
@@ -156,19 +257,35 @@ class BlogAgentEngine:
         outline_feedback: str = "",
         updated_outline: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute (or resume) the 5-stage blog production pipeline synchronously."""
+        """Run (or resume) the Google ADK blog writer workflow synchronously."""
+        return asyncio.run(
+            self._run_pipeline_async(
+                session_id,
+                overrides=overrides,
+                resume_from_outline=resume_from_outline,
+                outline_feedback=outline_feedback,
+                updated_outline=updated_outline,
+            )
+        )
+
+    async def _run_pipeline_async(
+        self,
+        session_id: str,
+        *,
+        overrides: ProviderOverrides | None = None,
+        resume_from_outline: bool = False,
+        outline_feedback: str = "",
+        updated_outline: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         session = self.storage.get_session(session_id)
         if not session:
             raise ValueError(f"Session '{session_id}' not found.")
 
         try:
-            provider = self.resolve_provider(overrides)
+            adk_model, provider_name, supports_search = self.resolve_adk_model(overrides)
         except LLMError as exc:
             self.storage.update_session(
-                session_id,
-                status="error",
-                current_stage="",
-                error_message=str(exc),
+                session_id, status="error", current_stage="", error_message=str(exc)
             )
             self._emit(session_id, "error", {"error": str(exc)})
             raise
@@ -177,15 +294,22 @@ class BlogAgentEngine:
             session_id,
             status="running",
             error_message="",
-            provider=provider.provider_name,
-            model=provider.model,
+            provider=provider_name,
+            model=adk_model.model,
         )
-        voice = session.get("voice_profile")
+
+        stage_start_times: dict[str, float] = {}
+
+        def _before_agent(callback_context: Any) -> None:
+            agent_name = getattr(callback_context, "agent_name", "")
+            stage_key, label = AGENT_TO_STAGE.get(agent_name, (agent_name, agent_name))
+            stage_start_times[agent_name] = time.monotonic()
+            self.storage.update_session(session_id, current_stage=stage_key)
+            self._emit(session_id, "stage_start", {"stage": stage_key, "label": label})
+
+        state = self._base_state(session)
 
         try:
-            strategy = session.get("strategy")
-            outline = updated_outline or session.get("outline")
-
             if not resume_from_outline:
                 self.storage.add_message(
                     session_id,
@@ -193,92 +317,28 @@ class BlogAgentEngine:
                     agent_stage="brief",
                     content=(
                         f"Generate a {session['blog_type']} blog post (~{session['target_words']} words) "
-                        f"on: **{session['topic']}** for *{session['audience']}*."
+                        f"on: **{session['topic']}** for *{session['audience']}*"
+                        + (" (grounded with Google Search)." if supports_search else ".")
                     ),
-                    metadata={"keywords": session["keywords"], "notes": session["notes"]},
-                )
-
-                # Stage 1: Strategist
-                strategy = self._run_stage_json(
-                    session_id=session_id,
-                    provider=provider,
-                    stage="strategist",
-                    label="Editorial Strategist",
-                    prompts=strategist_prompts(session, voice),
-                    input_summary=f"Topic: {session['topic']} | Audience: {session['audience']}",
-                    context={"brief": session, "voice": voice},
-                    temperature=0.65,
-                )
-                self.storage.update_session(
-                    session_id,
-                    strategy_json=strategy,
-                    title=strategy.get("working_title") or session["title"],
-                )
-                msg = self.storage.add_message(
-                    session_id,
-                    role="assistant",
-                    agent_stage="strategist",
-                    content=(
-                        f"**Stage 1 — Editorial Strategy Ready**\n\n"
-                        f"- **Working Title**: {strategy.get('working_title', session['title'])}\n"
-                        f"- **Core Thesis**: {strategy.get('core_thesis', '')}\n"
-                        f"- **Primary Keyword**: `{strategy.get('primary_keyword', '')}`\n"
-                        f"- **Differentiation**: {strategy.get('differentiation_angle', '')}"
-                    ),
-                    metadata={"strategy": strategy},
-                )
-                self._emit(session_id, "message", {"message": msg})
-
-                # Stage 2: Outline Architect
-                outline = self._run_stage_json(
-                    session_id=session_id,
-                    provider=provider,
-                    stage="architect",
-                    label="Outline Architect",
-                    prompts=architect_prompts(session, strategy, voice, feedback=outline_feedback),
-                    input_summary=f"Thesis: {strategy.get('core_thesis', '')[:120]}",
-                    context={
-                        "brief": session,
-                        "strategy": strategy,
-                        "voice": voice,
-                        "feedback": outline_feedback,
+                    metadata={
+                        "keywords": session["keywords"],
+                        "notes": session["notes"],
+                        "google_search": supports_search,
                     },
-                    temperature=0.65,
                 )
-                self.storage.update_session(
-                    session_id,
-                    outline_json=outline,
-                    title=outline.get("selected_title") or strategy.get("working_title") or session["title"],
-                )
-                section_bullets = "\n".join(
-                    f"{i + 1}. **{s.get('heading', '')}** (~{s.get('word_budget', 250)} words) — {s.get('goal', '')}"
-                    for i, s in enumerate(outline.get("sections", []))
-                )
-                msg = self.storage.add_message(
-                    session_id,
-                    role="assistant",
-                    agent_stage="architect",
-                    content=(
-                        f"**Stage 2 — Outline Blueprint Ready**\n\n"
-                        f"**Headline**: {outline.get('selected_title', '')}\n\n"
-                        f"{section_bullets}"
-                    ),
-                    metadata={"outline": outline},
-                )
-                self._emit(session_id, "message", {"message": msg})
-
                 if session.get("pause_for_outline"):
-                    self.storage.update_session(
-                        session_id,
-                        status="awaiting_outline",
-                        current_stage="architect",
+                    workflow = build_planning_workflow(
+                        adk_model,
+                        enable_google_search=supports_search,
+                        before_callback=_before_agent,
                     )
-                    self._emit(
-                        session_id,
-                        "awaiting_outline",
-                        {"outline": outline, "strategy": strategy},
+                else:
+                    workflow = build_full_blog_workflow(
+                        adk_model,
+                        enable_google_search=supports_search,
+                        before_callback=_before_agent,
                     )
-                    return self.storage.get_session(session_id)  # type: ignore[return-value]
+                trigger_text = f"Execute the Automated Blog Writer pipeline for topic: {session['topic']}"
             else:
                 if updated_outline is not None:
                     self.storage.update_session(
@@ -286,220 +346,378 @@ class BlogAgentEngine:
                         outline_json=updated_outline,
                         title=updated_outline.get("selected_title") or session["title"],
                     )
-                    outline = updated_outline
+                    state["outline"] = json.dumps(updated_outline, indent=2)
                 if outline_feedback.strip():
+                    state["outline_feedback"] = outline_feedback.strip()
                     self.storage.add_message(
                         session_id,
                         role="user",
                         agent_stage="architect",
                         content=f"Outline revision feedback: {outline_feedback.strip()}",
                     )
-                    outline = self._run_stage_json(
-                        session_id=session_id,
-                        provider=provider,
-                        stage="architect",
-                        label="Outline Architect (Revised)",
-                        prompts=architect_prompts(
-                            session, strategy or {}, voice, feedback=outline_feedback
-                        ),
-                        input_summary=f"Revised outline with feedback: {outline_feedback[:120]}",
-                        context={
-                            "brief": session,
-                            "strategy": strategy or {},
-                            "voice": voice,
-                            "feedback": outline_feedback,
-                        },
-                        temperature=0.65,
-                    )
-                    self.storage.update_session(
-                        session_id,
-                        outline_json=outline,
-                        title=outline.get("selected_title") or session["title"],
-                    )
                 else:
                     self.storage.add_message(
                         session_id,
                         role="user",
                         agent_stage="architect",
-                        content="Approved outline — proceed to drafting, quality critique, and polish.",
+                        content="Approved outline — proceed to drafting, quality critique, and SEO polish.",
+                    )
+                workflow = build_production_workflow(
+                    adk_model,
+                    include_outline_revision=bool(outline_feedback.strip()),
+                    before_callback=_before_agent,
+                )
+                trigger_text = "Proceed from the approved outline to draft, critique, and polish the blog post."
+
+            adk_session_service = InMemorySessionService()
+            adk_session = await adk_session_service.create_session(
+                app_name=APP_NAME,
+                user_id=DEFAULT_USER_ID,
+                session_id=f"{session_id}-{int(time.time() * 1000)}",
+                state=state,
+            )
+            runner = Runner(
+                agent=workflow,
+                app_name=APP_NAME,
+                session_service=adk_session_service,
+            )
+            new_message = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=trigger_text)],
+            )
+
+            latest_critique: dict[str, Any] = {}
+            latest_draft_md = ""
+            latest_draft_title = session["title"]
+
+            async for event in runner.run_async(
+                user_id=DEFAULT_USER_ID,
+                session_id=adk_session.id,
+                new_message=new_message,
+            ):
+                node_name = _event_node_name(event)
+                text = _event_text(event)
+                prompt_toks, comp_toks = _event_usage(event)
+                grounding = extract_grounding_metadata(getattr(event, "grounding_metadata", None))
+                node_path = (
+                    event.node_info.path
+                    if getattr(event, "node_info", None) and getattr(event.node_info, "path", None)
+                    else str(getattr(event, "author", ""))
+                )
+
+                if text or grounding["sources"] or grounding["search_queries"]:
+                    self.storage.record_adk_event(
+                        session_id=session_id,
+                        invocation_id=str(getattr(event, "invocation_id", "") or ""),
+                        author=str(getattr(event, "author", "") or node_name),
+                        node_path=node_path,
+                        text_preview=text,
+                        grounding=grounding,
+                        usage={"prompt_tokens": prompt_toks, "completion_tokens": comp_toks},
                     )
 
-            if not strategy:
-                strategy = {"working_title": session["title"], "primary_keyword": session["topic"]}
-            if not outline:
-                outline = {"selected_title": session["title"], "sections": []}
+                if node_name not in AGENT_TO_STAGE or not text:
+                    continue
 
-            # Stage 3: Long-Form Writer
-            self._set_stage(session_id, "writer", "Long-Form Writer")
-            sys_p, usr_p = writer_prompts(session, strategy, outline, voice)
-            writer_resp = provider.generate(
-                system_prompt=sys_p,
-                user_prompt=usr_p,
-                stage="writer",
-                expect_json=False,
-                temperature=0.72,
-                context={
-                    "brief": session,
-                    "strategy": strategy,
-                    "outline": outline,
-                    "voice": voice,
-                },
-            )
-            draft_md = self._clean_markdown(writer_resp.text)
-            draft_title = self._extract_h1(draft_md) or outline.get("selected_title") or session["title"]
-            run_w = self.storage.record_agent_run(
-                session_id=session_id,
-                stage="writer",
-                status="completed",
-                input_summary=f"Outline with {len(outline.get('sections', []))} sections",
-                output={"title": draft_title, "word_count": len(draft_md.split())},
-                provider=writer_resp.provider,
-                model=writer_resp.model,
-                prompt_tokens=writer_resp.prompt_tokens,
-                completion_tokens=writer_resp.completion_tokens,
-                duration_ms=writer_resp.duration_ms,
-            )
-            draft_v1 = self.storage.save_draft(
-                session_id=session_id,
-                title=draft_title,
-                markdown_content=draft_md,
-                change_summary="Initial full draft from outline blueprint",
-            )
-            self._emit(session_id, "stage_complete", {"stage": "writer", "run": run_w})
-            self._emit(session_id, "draft_saved", {"draft": draft_v1})
-            msg = self.storage.add_message(
-                session_id,
-                role="assistant",
-                agent_stage="writer",
-                content=(
-                    f"**Stage 3 — Draft v{draft_v1['version']} Completed** "
-                    f"({draft_v1['word_count']} words). Passing to the Editorial Quality Critic for rubric audit..."
-                ),
-                metadata={"draft_version": draft_v1["version"], "word_count": draft_v1["word_count"]},
-            )
-            self._emit(session_id, "message", {"message": msg})
+                stage_key, _ = AGENT_TO_STAGE[node_name]
+                started = stage_start_times.get(node_name)
+                duration_ms = int((time.monotonic() - started) * 1000) if started else 0
 
-            # Stage 4: Quality Critic
-            critique = self._run_stage_json(
-                session_id=session_id,
-                provider=provider,
-                stage="critic",
-                label="Quality Critic",
-                prompts=critic_prompts(session, strategy, draft_md, voice),
-                input_summary=f"Auditing Draft v{draft_v1['version']} ({draft_v1['word_count']} words)",
-                context={
-                    "brief": session,
-                    "strategy": strategy,
-                    "draft_markdown": draft_md,
-                    "voice": voice,
-                },
-                temperature=0.3,
-            )
-            directives_md = "\n".join(
-                f"- {d}" for d in critique.get("revision_directives", [])
-            )
-            msg = self.storage.add_message(
-                session_id,
-                role="assistant",
-                agent_stage="critic",
-                content=(
-                    f"**Stage 4 — Quality Audit Score: {critique.get('overall_score', 0)}/100**\n\n"
-                    f"Key revision directives sent to Managing Editor:\n{directives_md}"
-                ),
-                metadata={"critique": critique},
-            )
-            self._emit(session_id, "message", {"message": msg})
+                if node_name == "research_agent":
+                    current_session = self.storage.get_session(session_id)
+                    merged_research = _merge_research(
+                        current_session.get("research") if current_session else None,
+                        summary=text,
+                        grounding=grounding,
+                    )
+                    self.storage.update_session(session_id, research_json=merged_research)
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="research",
+                        status="completed",
+                        input_summary=f"Google Search research for: {session['topic']}",
+                        output={
+                            "summary": text,
+                            "search_queries": grounding["search_queries"],
+                            "source_count": len(grounding["sources"]),
+                        },
+                        grounding=grounding,
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "research", "run": run})
+                    source_lines = "\n".join(
+                        f"- {src['title']}" for src in grounding["sources"][:4]
+                    )
+                    query_str = ", ".join(f"`{q}`" for q in grounding["search_queries"][:3])
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="research",
+                        content=(
+                            f"**Stage 1 — Google Search Research Complete**\n\n"
+                            + (f"- **Queries**: {query_str}\n" if query_str else "")
+                            + (
+                                f"- **Grounded Sources ({len(grounding['sources'])})**:\n{source_lines}"
+                                if source_lines
+                                else "- Research brief synthesized for downstream agents."
+                            )
+                        ),
+                        metadata={"grounding": grounding},
+                    )
+                    self._emit(session_id, "message", {"message": msg})
 
-            # Stage 5: Managing Editor & SEO Packager
-            polished_bundle = self._run_stage_json(
-                session_id=session_id,
-                provider=provider,
-                stage="editor",
-                label="Managing Editor & SEO",
-                prompts=editor_prompts(session, strategy, draft_md, critique, voice),
-                input_summary=f"Polishing Draft v{draft_v1['version']} with {len(critique.get('revision_directives', []))} directives",
-                context={
-                    "brief": session,
-                    "strategy": strategy,
-                    "outline": outline,
-                    "draft_markdown": draft_md,
-                    "critique": critique,
-                    "voice": voice,
-                },
-                temperature=0.55,
-            )
-            final_md = self._clean_markdown(
-                polished_bundle.get("polished_markdown") or draft_md
-            )
-            final_title = (
-                polished_bundle.get("final_title")
-                or self._extract_h1(final_md)
-                or draft_title
-            )
-            updated_quality = polished_bundle.get("updated_quality") or critique
-            seo_kit = polished_bundle.get("seo") or {}
-            social_kit = polished_bundle.get("social") or {}
-            change_summary = (
-                polished_bundle.get("change_summary")
-                or "Editorial polish applying critic directives + SEO/social kit"
-            )
+                elif node_name == "strategist_agent":
+                    strategy = parse_json_response(text)
+                    self.storage.update_session(
+                        session_id,
+                        strategy_json=strategy,
+                        title=strategy.get("working_title") or session["title"],
+                    )
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="strategist",
+                        status="completed",
+                        input_summary=f"Topic + Web Research Brief ({session['audience']})",
+                        output=strategy,
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "strategist", "run": run})
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="strategist",
+                        content=(
+                            f"**Stage 2 — Editorial Strategy Ready**\n\n"
+                            f"- **Working Title**: {strategy.get('working_title', session['title'])}\n"
+                            f"- **Core Thesis**: {strategy.get('core_thesis', '')}\n"
+                            f"- **Primary Keyword**: `{strategy.get('primary_keyword', '')}`"
+                        ),
+                        metadata={"strategy": strategy},
+                    )
+                    self._emit(session_id, "message", {"message": msg})
 
-            draft_final = self.storage.save_draft(
-                session_id=session_id,
-                title=final_title,
-                markdown_content=final_md,
-                seo=seo_kit,
-                social=social_kit,
-                quality=updated_quality,
-                change_summary=change_summary,
-            )
-            self.storage.update_session(
-                session_id,
-                status="completed",
-                current_stage="editor",
-                title=final_title,
-                quality_score=int(round(updated_quality.get("overall_score", 0))),
-            )
-            self._emit(session_id, "draft_saved", {"draft": draft_final})
-            msg = self.storage.add_message(
-                session_id,
-                role="assistant",
-                agent_stage="editor",
-                content=(
-                    f"**Stage 5 — Polished Draft v{draft_final['version']} Ready!**\n\n"
-                    f"- **Quality Score**: {updated_quality.get('overall_score', 0)}/100 "
-                    f"(up from {critique.get('overall_score', 0)}/100)\n"
-                    f"- **Length**: {draft_final['word_count']} words "
-                    f"(~{seo_kit.get('estimated_read_minutes', max(2, round(draft_final['word_count'] / 220)))} min read)\n"
-                    f"- **Editorial Improvements**: {change_summary}\n\n"
-                    f"Use this chat anytime to refine sections, add examples, change tone, or tailor the angle."
-                ),
-                metadata={
-                    "draft_version": draft_final["version"],
-                    "quality_score": updated_quality.get("overall_score"),
-                },
-            )
-            self._emit(session_id, "message", {"message": msg})
+                elif node_name == "architect_agent":
+                    outline = parse_json_response(text)
+                    latest_draft_title = (
+                        outline.get("selected_title") or session["title"]
+                    )
+                    self.storage.update_session(
+                        session_id,
+                        outline_json=outline,
+                        title=latest_draft_title,
+                    )
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="architect",
+                        status="completed",
+                        input_summary="Strategy + Research -> Section Blueprint",
+                        output=outline,
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "architect", "run": run})
+                    section_bullets = "\n".join(
+                        f"{i + 1}. **{s.get('heading', '')}** (~{s.get('word_budget', 250)}w) — {s.get('goal', '')}"
+                        for i, s in enumerate(outline.get("sections", []))
+                    )
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="architect",
+                        content=(
+                            f"**Stage 3 — Outline Blueprint Ready**\n\n"
+                            f"**Headline**: {latest_draft_title}\n\n"
+                            f"{section_bullets}"
+                        ),
+                        metadata={"outline": outline},
+                    )
+                    self._emit(session_id, "message", {"message": msg})
+
+                elif node_name == "writer_agent":
+                    latest_draft_md = self._clean_markdown(text)
+                    latest_draft_title = self._extract_h1(latest_draft_md) or latest_draft_title
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="writer",
+                        status="completed",
+                        input_summary="Drafting full grounded Markdown post from outline",
+                        output={"title": latest_draft_title, "word_count": len(latest_draft_md.split())},
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    draft_v1 = self.storage.save_draft(
+                        session_id=session_id,
+                        title=latest_draft_title,
+                        markdown_content=latest_draft_md,
+                        change_summary="Initial Google Search-grounded draft from ADK Writer Agent",
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "writer", "run": run})
+                    self._emit(session_id, "draft_saved", {"draft": draft_v1})
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="writer",
+                        content=(
+                            f"**Stage 4 — Draft v{draft_v1['version']} Completed** "
+                            f"({draft_v1['word_count']} words). Handing off to the ADK Quality Critic Agent..."
+                        ),
+                        metadata={"draft_version": draft_v1["version"], "word_count": draft_v1["word_count"]},
+                    )
+                    self._emit(session_id, "message", {"message": msg})
+
+                elif node_name == "critic_agent":
+                    latest_critique = parse_json_response(text)
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="critic",
+                        status="completed",
+                        input_summary="6-dimension editorial quality & grounding audit",
+                        output=latest_critique,
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "critic", "run": run})
+                    directives_md = "\n".join(
+                        f"- {d}" for d in latest_critique.get("revision_directives", [])
+                    )
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="critic",
+                        content=(
+                            f"**Stage 5 — Quality Audit Score: {latest_critique.get('overall_score', 0)}/100**\n\n"
+                            f"Revision directives sent to Managing Editor Agent:\n{directives_md}"
+                        ),
+                        metadata={"critique": latest_critique},
+                    )
+                    self._emit(session_id, "message", {"message": msg})
+
+                elif node_name == "editor_agent":
+                    bundle = parse_json_response(text)
+                    final_md = self._clean_markdown(
+                        bundle.get("polished_markdown") or latest_draft_md
+                    )
+                    final_title = (
+                        bundle.get("final_title")
+                        or self._extract_h1(final_md)
+                        or latest_draft_title
+                    )
+                    updated_quality = bundle.get("updated_quality") or latest_critique
+                    seo_kit = bundle.get("seo") or {}
+                    social_kit = bundle.get("social") or {}
+                    change_summary = (
+                        bundle.get("change_summary")
+                        or "Editorial polish applying critic directives + SEO/social kit"
+                    )
+                    run = self.storage.record_agent_run(
+                        session_id=session_id,
+                        stage="editor",
+                        status="completed",
+                        input_summary="Applying critic directives & packaging SEO/social kit",
+                        output={
+                            "final_title": final_title,
+                            "overall_score": updated_quality.get("overall_score"),
+                            "seo": seo_kit,
+                        },
+                        provider=provider_name,
+                        model=adk_model.model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        duration_ms=duration_ms,
+                    )
+                    draft_final = self.storage.save_draft(
+                        session_id=session_id,
+                        title=final_title,
+                        markdown_content=final_md,
+                        seo=seo_kit,
+                        social=social_kit,
+                        quality=updated_quality,
+                        change_summary=change_summary,
+                    )
+                    self.storage.update_session(
+                        session_id,
+                        status="completed",
+                        current_stage="editor",
+                        title=final_title,
+                        quality_score=int(round(updated_quality.get("overall_score", 0))),
+                    )
+                    self._emit(session_id, "stage_complete", {"stage": "editor", "run": run})
+                    self._emit(session_id, "draft_saved", {"draft": draft_final})
+                    msg = self.storage.add_message(
+                        session_id,
+                        role="assistant",
+                        agent_stage="editor",
+                        content=(
+                            f"**Stage 6 — Polished Draft v{draft_final['version']} Ready!**\n\n"
+                            f"- **Quality Score**: {updated_quality.get('overall_score', 0)}/100 "
+                            f"(up from {latest_critique.get('overall_score', 0)}/100)\n"
+                            f"- **Length**: {draft_final['word_count']} words "
+                            f"(~{seo_kit.get('estimated_read_minutes', max(2, round(draft_final['word_count'] / 220)))} min read)\n"
+                            f"- **Improvements**: {change_summary}\n\n"
+                            "Use this chat anytime to refine sections—or toggle **Google Search** to pull fresh web facts into your post."
+                        ),
+                        metadata={
+                            "draft_version": draft_final["version"],
+                            "quality_score": updated_quality.get("overall_score"),
+                        },
+                    )
+                    self._emit(session_id, "message", {"message": msg})
+
+            # Handle pause at outline checkpoint cleanly
+            if not resume_from_outline and session.get("pause_for_outline"):
+                paused = self.storage.update_session(
+                    session_id,
+                    status="awaiting_outline",
+                    current_stage="architect",
+                )
+                self._emit(
+                    session_id,
+                    "awaiting_outline",
+                    {
+                        "outline": paused.get("outline") if paused else None,
+                        "strategy": paused.get("strategy") if paused else None,
+                        "research": paused.get("research") if paused else None,
+                    },
+                )
+                return paused  # type: ignore[return-value]
+
             final_session = self.storage.get_session(session_id)
+            assert final_session is not None
             self._emit(
                 session_id,
                 "completed",
-                {
-                    "session": final_session,
-                    "draft": draft_final,
-                },
+                {"session": final_session, "draft": final_session.get("latest_draft")},
             )
-            return final_session  # type: ignore[return-value]
+            return final_session
 
         except Exception as exc:
+            curr = self.storage.get_session(session_id)
+            curr_stage = (curr.get("current_stage") if curr else "") or "pipeline"
             self.storage.record_agent_run(
                 session_id=session_id,
-                stage=self.storage.get_session(session_id).get("current_stage") or "pipeline",  # type: ignore[union-attr]
+                stage=curr_stage,
                 status="error",
-                input_summary="Pipeline execution failed",
+                input_summary="ADK workflow execution failed",
                 output={},
-                provider=provider.provider_name,
-                model=provider.model,
+                provider=provider_name,
+                model=adk_model.model,
                 error_message=str(exc),
             )
             self.storage.update_session(
@@ -511,7 +729,7 @@ class BlogAgentEngine:
                 session_id,
                 role="system",
                 agent_stage="error",
-                content=f"Pipeline paused due to error: {exc}",
+                content=f"ADK pipeline paused due to error: {exc}",
             )
             self._emit(session_id, "message", {"message": err_msg})
             self._emit(session_id, "error", {"error": str(exc)})
@@ -522,9 +740,27 @@ class BlogAgentEngine:
         session_id: str,
         instruction: str,
         *,
+        force_search: bool = False,
         overrides: ProviderOverrides | None = None,
     ) -> dict[str, Any]:
-        """Interactive chat turn that persists conversation and optionally creates a new draft revision."""
+        """Interactive Co-Editor turn routed through an ADK Workflow (with optional Google Search)."""
+        return asyncio.run(
+            self._chat_refine_async(
+                session_id,
+                instruction,
+                force_search=force_search,
+                overrides=overrides,
+            )
+        )
+
+    async def _chat_refine_async(
+        self,
+        session_id: str,
+        instruction: str,
+        *,
+        force_search: bool = False,
+        overrides: ProviderOverrides | None = None,
+    ) -> dict[str, Any]:
         session = self.storage.get_session(session_id)
         if not session:
             raise ValueError(f"Session '{session_id}' not found.")
@@ -533,35 +769,118 @@ class BlogAgentEngine:
         if not clean_instruction:
             raise ValueError("Instruction cannot be empty.")
 
-        provider = self.resolve_provider(overrides)
+        adk_model, provider_name, supports_search = self.resolve_adk_model(overrides)
         user_msg = self.storage.add_message(
             session_id,
             role="user",
             agent_stage="chat_refiner",
             content=clean_instruction,
+            metadata={"force_search": force_search},
         )
         self._emit(session_id, "message", {"message": user_msg})
 
         latest_draft = session.get("latest_draft")
-        sys_p, usr_p = chat_refiner_prompts(
-            session,
-            latest_draft,
-            session.get("messages", []),
-            clean_instruction,
+        history_lines = [
+            f"{m['role'].upper()}: {m['content'][:450]}"
+            for m in session.get("messages", [])[-8:]
+        ]
+        state = self._base_state(session)
+        state.update({
+            "current_title": latest_draft["title"] if latest_draft else session["title"],
+            "draft_markdown": latest_draft["markdown_content"] if latest_draft else "",
+            "chat_history": "\n".join(history_lines),
+            "user_instruction": clean_instruction,
+            "force_web_search": bool(force_search),
+            "chat_research": "",
+        })
+
+        stage_start_times: dict[str, float] = {}
+
+        def _before_cb(callback_context: Any) -> None:
+            stage_start_times[getattr(callback_context, "agent_name", "")] = time.monotonic()
+
+        workflow = build_chat_refinement_workflow(
+            adk_model,
+            enable_google_search=supports_search,
+            before_callback=_before_cb,
         )
-        resp = provider.generate(
-            system_prompt=sys_p,
-            user_prompt=usr_p,
-            stage="chat_refiner",
-            expect_json=True,
-            temperature=0.6,
-            context={
-                "session": session,
-                "current_draft": latest_draft,
-                "instruction": clean_instruction,
-            },
+        svc = InMemorySessionService()
+        adk_sess = await svc.create_session(
+            app_name=APP_NAME,
+            user_id=DEFAULT_USER_ID,
+            session_id=f"{session_id}-chat-{int(time.time() * 1000)}",
+            state=state,
         )
-        parsed = parse_json_response(resp.text)
+        runner = Runner(agent=workflow, app_name=APP_NAME, session_service=svc)
+        msg_content = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=clean_instruction)],
+        )
+
+        search_grounding: dict[str, Any] = {"search_queries": [], "sources": []}
+        editor_raw = ""
+        editor_tokens = (0, 0)
+        editor_duration = 0
+        used_google_search = False
+
+        async for event in runner.run_async(
+            user_id=DEFAULT_USER_ID,
+            session_id=adk_sess.id,
+            new_message=msg_content,
+        ):
+            node_name = _event_node_name(event)
+            text = _event_text(event)
+            p_tok, c_tok = _event_usage(event)
+            grounding = extract_grounding_metadata(getattr(event, "grounding_metadata", None))
+            node_path = (
+                event.node_info.path
+                if getattr(event, "node_info", None) and getattr(event.node_info, "path", None)
+                else str(getattr(event, "author", ""))
+            )
+
+            if text or grounding["sources"] or grounding["search_queries"]:
+                self.storage.record_adk_event(
+                    session_id=session_id,
+                    invocation_id=str(getattr(event, "invocation_id", "") or ""),
+                    author=str(getattr(event, "author", "") or node_name),
+                    node_path=node_path,
+                    text_preview=text,
+                    grounding=grounding,
+                    usage={"prompt_tokens": p_tok, "completion_tokens": c_tok},
+                )
+
+            if node_name == "chat_search_agent" and text:
+                used_google_search = True
+                search_grounding = grounding
+                started = stage_start_times.get(node_name)
+                dur = int((time.monotonic() - started) * 1000) if started else 0
+                curr = self.storage.get_session(session_id)
+                merged_research = _merge_research(
+                    curr.get("research") if curr else None,
+                    summary=f"### Co-Editor Search Findings ({clean_instruction[:70]})\n{text}",
+                    grounding=grounding,
+                )
+                self.storage.update_session(session_id, research_json=merged_research)
+                self.storage.record_agent_run(
+                    session_id=session_id,
+                    stage="chat_search",
+                    status="completed",
+                    input_summary=f"Google Search lookup: {clean_instruction[:140]}",
+                    output={"findings": text, "source_count": len(grounding["sources"])},
+                    grounding=grounding,
+                    provider=provider_name,
+                    model=adk_model.model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    duration_ms=dur,
+                )
+            elif node_name == "chat_editor_agent" and text:
+                editor_raw = text
+                editor_tokens = (p_tok, c_tok)
+                started = stage_start_times.get(node_name)
+                editor_duration = int((time.monotonic() - started) * 1000) if started else 0
+
+        parsed = parse_json_response(editor_raw)
         reply_text = (parsed.get("assistant_reply") or "Updated your blog draft.").strip()
         should_update = bool(parsed.get("update_draft")) and bool(
             (parsed.get("updated_markdown") or "").strip()
@@ -600,12 +919,14 @@ class BlogAgentEngine:
             output={
                 "updated_draft": should_update,
                 "new_version": new_draft["version"] if new_draft else None,
+                "used_google_search": used_google_search,
             },
-            provider=resp.provider,
-            model=resp.model,
-            prompt_tokens=resp.prompt_tokens,
-            completion_tokens=resp.completion_tokens,
-            duration_ms=resp.duration_ms,
+            grounding=search_grounding,
+            provider=provider_name,
+            model=adk_model.model,
+            prompt_tokens=editor_tokens[0],
+            completion_tokens=editor_tokens[1],
+            duration_ms=editor_duration,
         )
         assistant_msg = self.storage.add_message(
             session_id,
@@ -615,6 +936,8 @@ class BlogAgentEngine:
             metadata={
                 "updated_draft": should_update,
                 "draft_version": new_draft["version"] if new_draft else None,
+                "used_google_search": used_google_search,
+                "grounding": search_grounding,
             },
         )
         self._emit(session_id, "message", {"message": assistant_msg})
@@ -623,6 +946,8 @@ class BlogAgentEngine:
             "assistant_message": assistant_msg,
             "draft": new_draft,
             "run": run,
+            "used_google_search": used_google_search,
+            "grounding": search_grounding,
         }
 
     def audit_latest_draft(
@@ -631,31 +956,66 @@ class BlogAgentEngine:
         *,
         overrides: ProviderOverrides | None = None,
     ) -> dict[str, Any]:
-        """Re-run the Quality Critic on the session's latest draft and persist updated scores."""
+        """Re-run the ADK Quality Critic Agent on the latest draft via Google ADK Runner."""
+        return asyncio.run(self._audit_latest_draft_async(session_id, overrides=overrides))
+
+    async def _audit_latest_draft_async(
+        self,
+        session_id: str,
+        *,
+        overrides: ProviderOverrides | None = None,
+    ) -> dict[str, Any]:
         session = self.storage.get_session(session_id)
         if not session or not session.get("latest_draft"):
             raise ValueError("No draft available to audit.")
-        provider = self.resolve_provider(overrides)
+        adk_model, provider_name, _ = self.resolve_adk_model(overrides)
         latest = session["latest_draft"]
-        strategy = session.get("strategy") or {"primary_keyword": session["topic"]}
-        critique = self._run_stage_json(
-            session_id=session_id,
-            provider=provider,
-            stage="critic",
-            label="Quality Re-Audit",
-            prompts=critic_prompts(
-                session, strategy, latest["markdown_content"], session.get("voice_profile")
-            ),
-            input_summary=f"Re-auditing Draft v{latest['version']}",
-            context={
-                "brief": session,
-                "strategy": strategy,
-                "draft_markdown": latest["markdown_content"],
-                "voice": session.get("voice_profile"),
-            },
-            temperature=0.3,
+
+        state = self._base_state(session)
+        state["draft_markdown"] = latest["markdown_content"]
+
+        t0 = time.monotonic()
+        critic = create_critic_agent(adk_model)
+        svc = InMemorySessionService()
+        adk_sess = await svc.create_session(
+            app_name=APP_NAME,
+            user_id=DEFAULT_USER_ID,
+            session_id=f"{session_id}-audit-{int(time.time() * 1000)}",
+            state=state,
         )
+        runner = Runner(agent=critic, app_name=APP_NAME, session_service=svc)
+        msg_content = types.Content(
+            role="user", parts=[types.Part.from_text(text="Audit this draft now.")]
+        )
+
+        raw_text = ""
+        p_tok = c_tok = 0
+        async for event in runner.run_async(
+            user_id=DEFAULT_USER_ID,
+            session_id=adk_sess.id,
+            new_message=msg_content,
+        ):
+            txt = _event_text(event)
+            if txt:
+                raw_text = txt
+                p_tok, c_tok = _event_usage(event)
+
+        critique = parse_json_response(raw_text)
+        duration_ms = int((time.monotonic() - t0) * 1000)
         score = int(round(critique.get("overall_score", 0)))
+
+        self.storage.record_agent_run(
+            session_id=session_id,
+            stage="critic",
+            status="completed",
+            input_summary=f"ADK Quality Re-Audit of Draft v{latest['version']}",
+            output=critique,
+            provider=provider_name,
+            model=adk_model.model,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            duration_ms=duration_ms,
+        )
         self.storage.update_session(session_id, quality_score=score)
         new_draft = self.storage.save_draft(
             session_id=session_id,
@@ -664,14 +1024,14 @@ class BlogAgentEngine:
             seo=latest.get("seo") or {},
             social=latest.get("social") or {},
             quality=critique,
-            change_summary=f"Quality re-audit scored {score}/100",
+            change_summary=f"ADK Quality re-audit scored {score}/100",
         )
         msg = self.storage.add_message(
             session_id,
             role="assistant",
             agent_stage="critic",
             content=(
-                f"**Quality Re-Audit Complete: {score}/100**\n\n"
+                f"**ADK Quality Re-Audit Complete: {score}/100**\n\n"
                 + "\n".join(f"- {d}" for d in critique.get("revision_directives", []))
             ),
             metadata={"critique": critique},
@@ -692,21 +1052,12 @@ class BlogAgentEngine:
         target_words: int,
         overrides: ProviderOverrides | None = None,
     ) -> dict[str, Any]:
-        """Queue and execute multiple blog sessions sequentially to scale production."""
+        """Queue and execute multiple blog sessions sequentially via Google ADK."""
         clean_topics = [t.strip() for t in topics if t.strip()]
         if not clean_topics:
             raise ValueError("Provide at least one blog topic.")
 
-        ov = overrides or ProviderOverrides()
-        provider_name = ov.provider or self.config.default_provider or "demo"
-        model_name = ov.model or (
-            self.config.gemini_model
-            if provider_name == "gemini"
-            else self.config.openai_model
-            if provider_name == "openai"
-            else "demo-studio-v1"
-        )
-
+        adk_model, provider_name, _ = self.resolve_adk_model(overrides)
         session_ids: list[str] = []
         for topic in clean_topics:
             sess = self.storage.create_session(
@@ -718,7 +1069,7 @@ class BlogAgentEngine:
                 target_words=target_words,
                 pause_for_outline=False,
                 provider=provider_name,
-                model=model_name,
+                model=adk_model.model,
             )
             session_ids.append(sess["id"])
 
@@ -755,58 +1106,13 @@ class BlogAgentEngine:
             self.events.publish("global", "batch_update", {"batch": updated})
 
         threading.Thread(
-            target=_batch_worker, daemon=True, name=f"batch-{batch['id']}"
+            target=_batch_worker, daemon=True, name=f"adk-batch-{batch['id']}"
         ).start()
         return batch
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-    def _set_stage(self, session_id: str, stage: str, label: str) -> None:
-        self.storage.update_session(session_id, current_stage=stage)
-        self._emit(session_id, "stage_start", {"stage": stage, "label": label})
-
-    def _run_stage_json(
-        self,
-        *,
-        session_id: str,
-        provider: BaseLLMProvider,
-        stage: str,
-        label: str,
-        prompts: tuple[str, str],
-        input_summary: str,
-        context: dict[str, Any],
-        temperature: float,
-    ) -> dict[str, Any]:
-        self._set_stage(session_id, stage, label)
-        sys_p, usr_p = prompts
-        resp = provider.generate(
-            system_prompt=sys_p,
-            user_prompt=usr_p,
-            stage=stage,
-            expect_json=True,
-            temperature=temperature,
-            context=context,
-        )
-        parsed = parse_json_response(resp.text)
-        run = self.storage.record_agent_run(
-            session_id=session_id,
-            stage=stage,
-            status="completed",
-            input_summary=input_summary,
-            output=parsed,
-            provider=resp.provider,
-            model=resp.model,
-            prompt_tokens=resp.prompt_tokens,
-            completion_tokens=resp.completion_tokens,
-            duration_ms=resp.duration_ms,
-        )
-        self._emit(session_id, "stage_complete", {"stage": stage, "run": run})
-        return parsed
-
     @staticmethod
     def _clean_markdown(text: str) -> str:
-        cleaned = text.strip()
+        cleaned = (text or "").strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```(?:markdown|md)?\s*", "", cleaned, flags=re.IGNORECASE)
             cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -834,8 +1140,13 @@ def export_session_markdown(session: dict[str, Any], version: int | None = None)
         raise ValueError("No draft available to export.")
 
     seo = draft.get("seo") or {}
-    slug = seo.get("slug") or re.sub(r"[^a-z0-9]+", "-", draft["title"].lower()).strip("-") or "blog-post"
+    slug = (
+        seo.get("slug")
+        or re.sub(r"[^a-z0-9]+", "-", draft["title"].lower()).strip("-")
+        or "blog-post"
+    )
     tags = seo.get("tags") or []
+    sources = (session.get("research") or {}).get("sources") or []
     frontmatter = [
         "---",
         f'title: "{draft["title"].replace(chr(34), chr(39))}"',
@@ -844,11 +1155,16 @@ def export_session_markdown(session: dict[str, Any], version: int | None = None)
         f"tags: {json.dumps(tags)}",
         f"quality_score: {draft.get('quality', {}).get('overall_score', session.get('quality_score') or '')}",
         f"version: {draft['version']}",
+        f"grounded_sources: {len(sources)}",
         f'updated_at: "{draft["created_at"]}"',
         "---",
         "",
     ]
-    return f"{slug}-v{draft['version']}.md", "\n".join(frontmatter) + draft["markdown_content"] + "\n"
+    body = draft["markdown_content"]
+    if sources:
+        refs = "\n".join(f"- [{s['title']}]({s['url']})" for s in sources)
+        body = f"{body}\n\n## References & Grounded Sources\n\n{refs}"
+    return f"{slug}-v{draft['version']}.md", "\n".join(frontmatter) + body + "\n"
 
 
 def _simple_md_to_html(md: str) -> str:
@@ -860,6 +1176,7 @@ def _simple_md_to_html(md: str) -> str:
 
     def inline(s: str) -> str:
         s = html.escape(s)
+        s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r'<a href="\2" target="_blank" rel="noopener">\1</a>', s)
         s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
         s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
         s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
@@ -921,7 +1238,7 @@ def _simple_md_to_html(md: str) -> str:
 
 
 def export_session_html(session: dict[str, Any], version: int | None = None) -> tuple[str, str]:
-    filename_md, _ = export_session_markdown(session, version=version)
+    filename_md, md_with_frontmatter = export_session_markdown(session, version=version)
     drafts = session.get("drafts") or []
     draft = (
         next((d for d in drafts if d["version"] == version), None)
@@ -930,7 +1247,9 @@ def export_session_html(session: dict[str, Any], version: int | None = None) -> 
     )
     assert draft is not None
     seo = draft.get("seo") or {}
-    body_html = _simple_md_to_html(draft["markdown_content"])
+    # Strip frontmatter for HTML body
+    body_md = md_with_frontmatter.split("---\n", 2)[-1].strip()
+    body_html = _simple_md_to_html(body_md)
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -948,6 +1267,7 @@ def export_session_html(session: dict[str, Any], version: int | None = None) -> 
     th, td {{ border: 1px solid #dcd8cf; padding: 10px 12px; text-align: left; }}
     th {{ background: #f2f0ea; }}
     code {{ background: #efece6; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }}
+    a {{ color: #0f5132; }}
   </style>
 </head>
 <body>
