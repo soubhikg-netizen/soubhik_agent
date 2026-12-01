@@ -1,0 +1,8 @@
+project_id             = "your-gcp-project-id"
+region                 = "us-central1"
+service_name           = "soubhik-blog-agent"
+container_image        = "us-central1-docker.pkg.dev/your-gcp-project-id/soubhik-blog-agent-repo/blog-agent:latest"
+gemini_fast_model      = "gemini-2.5-flash"
+gemini_reasoning_model = "gemini-2.5-pro"
+otel_endpoint          = ""
+allow_unauthenticated  = false

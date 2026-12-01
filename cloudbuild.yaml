@@ -1,0 +1,83 @@
+# ==============================================================================
+# Google Cloud Build CI/CD Pipeline — Automated Blog Writer Agent (Google ADK)
+# Runs unit/integration tests, strict Golden Dataset Evaluation Gate, Terraform
+# validation, Artifact Registry container build, and Cloud Run deployment.
+# ==============================================================================
+substitutions:
+  _REGION: "us-central1"
+  _SERVICE_NAME: "soubhik-blog-agent"
+  _AR_REPO: "soubhik-blog-agent-repo"
+
+steps:
+  # 1. Install dependencies & run unit + integration test suite
+  - id: "unit-and-integration-tests"
+    name: "python:3.11-slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        pip install --no-cache-dir -r requirements.txt
+        python -m unittest discover -s tests -v
+
+  # 2. Run automated Golden Dataset Evaluation Suite (strict quality & PII gate)
+  - id: "golden-dataset-eval-gate"
+    name: "python:3.11-slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        pip install --no-cache-dir -r requirements.txt
+        python evals/run_eval.py --strict --output eval_report.json
+
+  # 3. Validate Terraform Infrastructure as Code
+  - id: "terraform-validate"
+    name: "hashicorp/terraform:1.9.8"
+    dir: "infra/terraform"
+    entrypoint: "sh"
+    args:
+      - "-ceu"
+      - |
+        terraform fmt -check -recursive
+        terraform init -backend=false
+        terraform validate
+
+  # 4. Build production container image
+  - id: "docker-build"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent:${SHORT_SHA}"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent:latest"
+      - "."
+
+  # 5. Push image to Artifact Registry
+  - id: "docker-push"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "push"
+      - "--all-tags"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent"
+
+  # 6. Apply Terraform IaC to deploy Cloud Run with Secret Manager bindings
+  - id: "terraform-apply"
+    name: "hashicorp/terraform:1.9.8"
+    dir: "infra/terraform"
+    entrypoint: "sh"
+    args:
+      - "-ceu"
+      - |
+        terraform init
+        terraform apply -auto-approve \
+          -var="project_id=${PROJECT_ID}" \
+          -var="region=${_REGION}" \
+          -var="service_name=${_SERVICE_NAME}" \
+          -var="container_image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent:${SHORT_SHA}"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/blog-agent:latest"
+
+options:
+  logging: CLOUD_LOGGING_ONLY

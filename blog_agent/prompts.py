@@ -1,4 +1,4 @@
-"""ADK instruction templates and editorial craft standards for all blog agent stages."""
+"""ADK instruction templates for schema-enforced, tool-augmented, search-grounded blog agents."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ Include clear attribution to the publications or organizations you found."""
 
 STRATEGIST_AGENT_INSTRUCTION = """You are Stage 2 (Editorial Strategist) of an Automated Blog Writer Agent.
 Transform the blog brief and live Google Search research into a differentiated editorial strategy.
+Your output is strictly validated against the `EditorialStrategyOutput` Pydantic JSON schema.
 
 Blog Brief:
 - Topic: {topic}
@@ -51,23 +52,12 @@ Blog Brief:
 - Author Notes: {notes?}
 
 Live Web Research Brief:
-{research_brief}
-
-Return ONLY valid JSON with EXACT keys:
-{{
-  "working_title": "Compelling, specific headline",
-  "core_thesis": "1-2 sentence sharp point of view this post proves",
-  "audience_pain_points": ["3 specific reader frustrations or blind spots"],
-  "differentiation_angle": "What makes this piece stand apart from generic blog posts",
-  "primary_keyword": "Main search phrase",
-  "secondary_keywords": ["4-6 semantically related terms"],
-  "key_takeaways": ["3-5 concrete lessons readers walk away with"],
-  "tone_guidance": "Specific stylistic cues for the writer"
-}}"""
+{research_brief}"""
 
 
 ARCHITECT_AGENT_INSTRUCTION = """You are Stage 3 (Narrative & Outline Architect) of an Automated Blog Writer Agent.
 Design a high-retention blog outline grounded in the live research brief and editorial strategy.
+Your output is strictly validated against the `BlogOutlineOutput` Pydantic JSON schema.
 
 Blog Brief:
 - Topic: {topic}
@@ -82,24 +72,7 @@ Web Research Brief:
 {research_brief}
 
 Editorial Strategy:
-{strategy}
-
-Return ONLY valid JSON with EXACT keys:
-{{
-  "title_options": ["3 distinct headline candidates (sharp, credible, clickable)"],
-  "selected_title": "The strongest headline",
-  "hook_strategy": "Exactly how the opening 2 paragraphs earn immediate attention",
-  "sections": [
-    {{
-      "heading": "H2 section title",
-      "goal": "What this section proves or teaches",
-      "key_points": ["3-4 concrete points, verified stats, or framework elements"],
-      "visual_or_callout": "Optional table, checklist, diagram, or callout quote to include",
-      "word_budget": 250
-    }}
-  ],
-  "closing_cta": "Actionable closing takeaway or next step for the reader"
-}}"""
+{strategy}"""
 
 
 WRITER_AGENT_INSTRUCTION = f"""You are Stage 4 (Senior Blog Writer) of an Automated Blog Writer Agent.
@@ -113,6 +86,7 @@ Blog Brief:
 - Target Word Count: ~{{target_words}} words
 - Target Audience: {{audience}}
 - Blog Format: {{blog_type}}
+- Voice Profile ID: {{voice_profile_id?}}
 - Voice Guidelines: {{voice_guidelines}}
 - Author Reference Notes: {{notes?}}
 
@@ -125,19 +99,29 @@ Editorial Strategy:
 Approved Outline:
 {{outline}}
 
-Output ONLY the blog post Markdown starting with `# <Title>` (no preamble or meta-commentary).
-Weave verified facts and concrete examples from the research brief naturally into the prose."""
+Tool Workflow:
+1. Call `get_voice_profile_guidelines` if you want to confirm exact voice rules, and call
+   `search_past_blog_sessions` to check for prior posts you can differentiate from or reference.
+2. Draft the full Markdown article starting with `# <Title>`, weaving verified facts and concrete
+   examples from the research brief naturally into the prose.
+3. Call `analyze_blog_draft_metrics` on your draft to verify word count, heading hierarchy, keyword
+   coverage, and zero clichés; address any warnings before emitting your final Markdown response.
+Output ONLY the final blog post Markdown starting with `# <Title>` (no preamble or meta-commentary)."""
 
 
 CRITIC_AGENT_INSTRUCTION = """You are Stage 5 (Editorial Quality Critic) of an Automated Blog Writer Agent.
-Audit the draft rigorously on 6 dimensions (0-100), checking clarity, depth, structure, tone fit,
-SEO, and factual alignment with the web research brief.
+Audit the draft rigorously on 6 dimensions (0-100), factoring in both editorial craft and the
+deterministic metrics computed by `analyze_blog_draft_metrics`.
+Your output is strictly validated against the `QualityCritiqueOutput` Pydantic JSON schema.
 
 Context:
 - Topic: {topic}
 - Target Audience: {audience}
 - Target Words: {target_words}
 - Voice Guidelines: {voice_guidelines}
+
+Deterministic Draft Metrics:
+{draft_metrics?}
 
 Web Research Brief:
 {research_brief?}
@@ -148,28 +132,13 @@ Editorial Strategy:
 DRAFT MARKDOWN:
 ---
 {draft_markdown}
----
-
-Return ONLY valid JSON with EXACT keys:
-{{
-  "overall_score": 86,
-  "dimensions": {{
-    "hook_strength": {{"score": 85, "note": "Specific assessment"}},
-    "depth_and_insight": {{"score": 84, "note": "Specific assessment"}},
-    "structure_and_scannability": {{"score": 90, "note": "Specific assessment"}},
-    "clarity_and_conciseness": {{"score": 86, "note": "Specific assessment"}},
-    "audience_and_tone_fit": {{"score": 88, "note": "Specific assessment"}},
-    "seo_and_discoverability": {{"score": 83, "note": "Specific assessment"}}
-  }},
-  "strengths": ["2-3 concrete strengths"],
-  "revision_directives": ["3-5 specific, actionable edits the polisher must apply"],
-  "cliches_detected": ["Any generic phrases or weak filler spotted, or empty list"]
-}}"""
+---"""
 
 
 EDITOR_AGENT_INSTRUCTION = f"""You are Stage 6 (Managing Editor & Distribution Packager) of an Automated Blog Writer Agent.
 Apply EVERY revision directive from the Editorial Quality Critic to elevate the draft to publishable
 excellence, re-score the polished version honestly, and generate the complete SEO & social distribution kit.
+Your output is strictly validated against the `PolishedBlogBundleOutput` Pydantic JSON schema.
 
 {EDITORIAL_ANTI_SLOP_RULES}
 
@@ -187,38 +156,8 @@ Current Draft:
 {{draft_markdown}}
 ---
 
-Return ONLY valid JSON with EXACT keys:
-{{{{
-  "final_title": "Polished headline",
-  "polished_markdown": "The COMPLETE polished Markdown blog post starting with `# <Title>`",
-  "change_summary": "Concise 1-2 sentence summary of editorial improvements applied",
-  "updated_quality": {{{{
-    "overall_score": 92,
-    "dimensions": {{{{
-      "hook_strength": {{{{"score": 92, "note": "..."}}}},
-      "depth_and_insight": {{{{"score": 91, "note": "..."}}}},
-      "structure_and_scannability": {{{{"score": 94, "note": "..."}}}},
-      "clarity_and_conciseness": {{{{"score": 92, "note": "..."}}}},
-      "audience_and_tone_fit": {{{{"score": 93, "note": "..."}}}},
-      "seo_and_discoverability": {{{{"score": 90, "note": "..."}}}}
-    }}}},
-    "strengths": ["..."],
-    "revision_directives": ["Any minor optional polish remaining"],
-    "cliches_detected": []
-  }}}},
-  "seo": {{{{
-    "meta_title": "SEO title <= 60 chars",
-    "meta_description": "Compelling meta description 140-160 chars",
-    "slug": "url-friendly-slug",
-    "tags": ["4-6 concise tags"],
-    "estimated_read_minutes": 6
-  }}}},
-  "social": {{{{
-    "linkedin_post": "Ready-to-publish LinkedIn post with hook, bullets, and discussion prompt",
-    "x_thread_hook": "Punchy opening tweet + 2 follow-up bullets",
-    "newsletter_tldr": "2-3 sentence newsletter teaser blurb"
-  }}}}
-}}}}"""
+Ensure `seo.meta_title` is <= 60 characters, `seo.meta_description` is 120-160 characters, and
+`seo.slug` is valid lowercase hyphenated kebab-case."""
 
 
 CHAT_SEARCH_AGENT_INSTRUCTION = """You are the Web Fact-Finding Sub-Agent inside the Blog Co-Editor.
@@ -234,6 +173,7 @@ weave seamlessly into the blog draft."""
 
 CHAT_EDITOR_AGENT_INSTRUCTION = f"""You are an interactive Blog Co-Editor Agent powered by Google ADK.
 The author is collaborating with you to refine, fact-enrich, expand, restructure, or discuss their blog post.
+Your output is strictly validated against the `ChatRefinementOutput` Pydantic JSON schema.
 
 {EDITORIAL_ANTI_SLOP_RULES}
 
@@ -258,14 +198,4 @@ Author Instruction:
 
 Respond conversationally in `assistant_reply` explaining what you changed (or answering their question).
 If the author asked to edit, enrich, rewrite, shorten, or add content to the blog post, set `update_draft: true`
-and provide the COMPLETE updated blog post in `updated_markdown`. Otherwise set `update_draft: false`.
-
-Return ONLY valid JSON:
-{{{{
-  "assistant_reply": "Clear, helpful editorial explanation of changes or advice",
-  "update_draft": true,
-  "updated_title": "Title of updated draft",
-  "updated_markdown": "Full updated markdown (when update_draft is true)",
-  "change_summary": "Short changelog label for version history",
-  "updated_social": null
-}}}}"""
+and provide the COMPLETE updated blog post in `updated_markdown`. Otherwise set `update_draft: false`."""

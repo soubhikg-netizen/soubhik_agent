@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     grounding_json TEXT NOT NULL DEFAULT '{}',
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    model_tier TEXT NOT NULL DEFAULT 'fast',
+    trace_id TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -230,10 +233,19 @@ class BlogStorage:
     def _initialize(self) -> None:
         with self._tx() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Safe schema migrations for DBs created before Google ADK refactor
+            # Safe schema migrations for DBs created before Google ADK / observability upgrades
             self._ensure_column(conn, "sessions", "research_json", "TEXT")
             self._ensure_column(
                 conn, "agent_runs", "grounding_json", "TEXT NOT NULL DEFAULT '{}'"
+            )
+            self._ensure_column(
+                conn, "agent_runs", "model_tier", "TEXT NOT NULL DEFAULT 'fast'"
+            )
+            self._ensure_column(
+                conn, "agent_runs", "trace_id", "TEXT NOT NULL DEFAULT ''"
+            )
+            self._ensure_column(
+                conn, "agent_runs", "tool_calls_json", "TEXT NOT NULL DEFAULT '[]'"
             )
             now = utc_now()
             for idx, profile in enumerate(DEFAULT_VOICE_PROFILES):
@@ -493,6 +505,7 @@ class BlogStorage:
     def _serialize_run(self, row: dict[str, Any]) -> dict[str, Any]:
         row["output"] = _loads_safe(row.pop("output_json", "{}"), {})
         row["grounding"] = _loads_safe(row.pop("grounding_json", "{}"), {})
+        row["tool_calls"] = _loads_safe(row.pop("tool_calls_json", "[]"), [])
         return row
 
     def _serialize_adk_event(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -556,6 +569,9 @@ class BlogStorage:
         output: Any,
         provider: str,
         model: str,
+        model_tier: str = "fast",
+        trace_id: str = "",
+        tool_calls: list[str] | None = None,
         grounding: dict[str, Any] | None = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
@@ -568,9 +584,9 @@ class BlogStorage:
                 """
                 INSERT INTO agent_runs (
                     session_id, stage, status, input_summary, output_json, grounding_json,
-                    provider, model, prompt_tokens, completion_tokens,
-                    duration_ms, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, model, model_tier, trace_id, tool_calls_json,
+                    prompt_tokens, completion_tokens, duration_ms, error_message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -581,6 +597,9 @@ class BlogStorage:
                     json.dumps(grounding or {}),
                     provider,
                     model,
+                    model_tier,
+                    trace_id,
+                    json.dumps(tool_calls or []),
                     int(prompt_tokens or 0),
                     int(completion_tokens or 0),
                     int(duration_ms or 0),

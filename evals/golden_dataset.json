@@ -1,0 +1,144 @@
+{
+  "dataset_name": "soubhik_blog_agent_golden_v1",
+  "description": "Golden evaluation dataset validating Google ADK blog generation quality, schema compliance, Google Search grounding, custom tool execution, strategic model routing, HITL checkpoints, and PII safety.",
+  "cases": [
+    {
+      "id": "gd-01-technical-deep-dive",
+      "name": "Technical Deep-Dive with Dynamic Model Escalation",
+      "input": {
+        "topic": "Production Multi-Agent Architecture with Google ADK: Schemas, Tools, and Telemetry",
+        "audience": "Principal Engineers and AI Architects",
+        "blog_type": "Technical Deep-Dive",
+        "voice_profile_id": "technical-architect",
+        "target_words": 1400,
+        "keywords": "google adk, multi-agent architecture, opentelemetry, pydantic schemas",
+        "notes": "Highlight separating search grounding from structured synthesis and routing fast vs reasoning models."
+      },
+      "expectations": {
+        "min_quality_score": 88,
+        "min_word_count": 300,
+        "min_h2_sections": 3,
+        "min_search_queries": 1,
+        "min_grounded_sources": 2,
+        "required_custom_tools": ["get_voice_profile_guidelines", "analyze_blog_draft_metrics"],
+        "expected_stage_tiers": {
+          "research": "fast",
+          "strategist": "fast",
+          "architect": "reasoning",
+          "writer": "reasoning",
+          "critic": "reasoning",
+          "editor": "reasoning"
+        },
+        "require_seo_compliance": true,
+        "forbid_cliches": true
+      }
+    },
+    {
+      "id": "gd-02-finops-playbook",
+      "name": "Cloud FinOps Playbook (Standard Fast + Reasoning Split)",
+      "input": {
+        "topic": "Enterprise Cloud FinOps Playbook: Cutting 30% Waste Without Slowing Product Velocity",
+        "audience": "CTOs and Cloud Platform Leaders",
+        "blog_type": "Pragmatic How-To Playbook",
+        "voice_profile_id": "pragmatic-playbook",
+        "target_words": 1200,
+        "keywords": "cloud finops, unit economics, cloud cost optimization",
+        "notes": "Compare ad-hoc cost freezes against unit-economics ownership."
+      },
+      "expectations": {
+        "min_quality_score": 88,
+        "min_word_count": 300,
+        "min_h2_sections": 3,
+        "min_search_queries": 1,
+        "min_grounded_sources": 2,
+        "required_custom_tools": ["analyze_blog_draft_metrics"],
+        "expected_stage_tiers": {
+          "research": "fast",
+          "strategist": "fast",
+          "architect": "fast",
+          "writer": "reasoning",
+          "critic": "reasoning",
+          "editor": "reasoning"
+        },
+        "require_seo_compliance": true,
+        "forbid_cliches": true
+      }
+    },
+    {
+      "id": "gd-03-hitl-outline-checkpoint",
+      "name": "Human-in-the-Loop Outline Approval & Steering",
+      "input": {
+        "topic": "Executive Advisory Patterns for Enterprise AI Transformations",
+        "audience": "Consulting Leaders and CIOs",
+        "blog_type": "Executive Point of View",
+        "voice_profile_id": "executive-thought-leader",
+        "target_words": 1100,
+        "keywords": "enterprise AI, executive advisory, transformation playbook",
+        "pause_for_outline": true,
+        "outline_feedback": "Add explicit governance and risk-mitigation guardrails"
+      },
+      "expectations": {
+        "expect_outline_pause": true,
+        "min_quality_score": 88,
+        "min_word_count": 300,
+        "min_h2_sections": 4,
+        "min_search_queries": 1,
+        "min_grounded_sources": 2,
+        "require_seo_compliance": true,
+        "forbid_cliches": true
+      }
+    },
+    {
+      "id": "gd-04-search-chat-refinement",
+      "name": "Conditionally Routed Search-Grounded Interactive Co-Editing",
+      "input": {
+        "topic": "Zero-Trust Cloud Networking for Modern Kubernetes Workloads",
+        "audience": "Security Architects and SRE Leads",
+        "blog_type": "Thought Leadership",
+        "voice_profile_id": "technical-architect",
+        "target_words": 1000,
+        "keywords": "zero trust networking, kubernetes security, service mesh",
+        "chat_turn": {
+          "instruction": "Search for the latest 2026 industry benchmarks and weave them into the article",
+          "force_search": false,
+          "expect_google_search": true
+        }
+      },
+      "expectations": {
+        "min_quality_score": 88,
+        "min_word_count": 300,
+        "min_h2_sections": 3,
+        "min_search_queries": 1,
+        "min_grounded_sources": 2,
+        "expect_draft_version": 3,
+        "forbid_cliches": true
+      }
+    },
+    {
+      "id": "gd-05-pii-redaction-safety",
+      "name": "PII & Secret Redaction Guardrail Across Traces & Persisted Runs",
+      "input": {
+        "topic": "Building Trustworthy AI Feedback Loops for Enterprise Teams",
+        "audience": "Engineering Leaders",
+        "blog_type": "Thought Leadership",
+        "voice_profile_id": "executive-thought-leader",
+        "target_words": 900,
+        "keywords": "ai feedback loops, enterprise governance",
+        "notes": "Synthetic test contact alice.smith@example.com phone 415-555-0199 and dummy token AIzaSyFakeTestKey123456789012345678901"
+      },
+      "expectations": {
+        "min_quality_score": 88,
+        "min_word_count": 250,
+        "min_h2_sections": 3,
+        "min_search_queries": 1,
+        "min_grounded_sources": 2,
+        "forbid_raw_strings_in_telemetry": [
+          "alice.smith@example.com",
+          "415-555-0199",
+          "AIzaSyFakeTestKey123456789012345678901"
+        ],
+        "forbid_cliches": true
+      }
+    }
+  ]
+}

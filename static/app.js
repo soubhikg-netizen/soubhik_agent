@@ -690,12 +690,22 @@
         (r) => `
         <div class="trace-card">
           <div class="trace-head">
-            <span class="trace-stage">ADK · ${escapeHtml(r.stage)}</span>
+            <span class="trace-stage">ADK · ${escapeHtml(r.stage)} ${r.model_tier ? `<span class="pill-mini pill-completed">${escapeHtml(r.model_tier)} tier</span>` : ""}</span>
             <span class="trace-metrics">
               ${escapeHtml(r.provider)}/${escapeHtml(r.model)} · ${r.duration_ms}ms · ${r.prompt_tokens} in / ${r.completion_tokens} out · ${formatTime(r.created_at)}
             </span>
           </div>
           <div class="trace-summary">${escapeHtml(r.input_summary)}</div>
+          ${
+            (r.tool_calls || []).length
+              ? `<div class="tag-list" style="margin-bottom:6px">${r.tool_calls.map((t) => `<span class="tag-pill">🛠 ${escapeHtml(t)}</span>`).join("")}</div>`
+              : ""
+          }
+          ${
+            r.trace_id
+              ? `<div class="muted-text" style="font-family:var(--font-mono);font-size:11px;margin-bottom:6px">OTEL trace_id: ${escapeHtml(r.trace_id)}</div>`
+              : ""
+          }
           ${
             (r.grounding?.search_queries || []).length
               ? `<div class="tag-list" style="margin-bottom:8px">${r.grounding.search_queries.map((q) => `<span class="tag-pill">🔍 ${escapeHtml(q)}</span>`).join("")}</div>`

@@ -82,6 +82,7 @@ class TestGoogleAdkAgents(unittest.TestCase):
                 "writer_agent",
                 "critic_agent",
                 "editor_agent",
+                "verify_seo_compliance_node",
             ],
         )
         self.assertGreaterEqual(len(grounding["search_queries"]), 1)

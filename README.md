@@ -1,32 +1,40 @@
 # BlogCraft — Automated Blog Writer Agent (`soubhik_agent`)
 
-An end-to-end **Automated Blog Writer Agent** built with the **Google Agent Development Kit (ADK)** and Google ADK's built-in **`google_search`** tool, paired with an interactive Editorial Studio web frontend and persistent SQLite interaction storage.
+A production-grade **Automated Blog Writer Agent** built on **Google Agent Development Kit (ADK)** with built-in **`google_search`** grounding, custom ADK tools with guided error handling, strict **Pydantic v2 `output_schema`** enforcement, **strategic tiered model routing**, **OpenTelemetry distributed tracing**, **structured PII-redacted JSON logging**, **Google Cloud Secret Manager** integration, **Terraform IaC**, a **Golden Dataset Evaluation Suite**, and an interactive Editorial Studio web UI backed by SQLite.
 
-## Google ADK Multi-Agent Architecture
+## Architecture Highlights
 
-BlogCraft orchestrates specialized `google.adk.agents.LlmAgent` stages inside composable `google.adk.Workflow` graphs executed by `google.adk.Runner`:
+### 1. Google ADK Multi-Agent Workflow + Strategic Tiered Model Routing
+BlogCraft orchestrates specialized `LlmAgent` stages inside composable `google.adk.Workflow` graphs executed via `google.adk.Runner`, routing each agent to the optimal model tier based on task complexity (`blog_agent/llm.py`, `blog_agent/agent.py`):
 
-1. **Stage 1 — `research_agent` (`tools=[google_search]`)**: Uses ADK's built-in `google_search` grounding tool to search the live web for recent trends, benchmarks, statistics, and authoritative sources. Captures `Event.grounding_metadata` (search queries + clickable source URLs) into SQLite.
-2. **Stage 2 — `strategist_agent`**: Synthesizes the blog brief and `{research_brief}` into a differentiated thesis, audience pain points, and SEO strategy.
-3. **Stage 3 — `architect_agent`**: Designs 3 headline candidates, opening hook strategy, and section-by-section word budgets. Supports an optional **Human-in-the-Loop Outline Checkpoint** to steer structure before drafting.
-4. **Stage 4 — `writer_agent`**: Drafts a structured, scannable Markdown post grounded in live web research and your selected **Voice Profile**.
-5. **Stage 5 — `critic_agent`**: Audits the draft across 6 editorial dimensions (*Hook*, *Depth*, *Structure*, *Clarity*, *Audience/Tone Fit*, *SEO*) and issues concrete revision directives.
-6. **Stage 6 — `editor_agent`**: Applies every critic directive automatically to produce a polished revision plus SEO meta preview and copy-ready **LinkedIn**, **X/Twitter**, and **Newsletter TL;DR** snippets.
+| Stage | ADK Agent | Model Tier | Default Gemini Model | Tools / Schema Contract |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Web Research** | `research_agent` | `fast` | `gemini-2.5-flash` | Built-in `google_search` grounding tool |
+| **2. Editorial Strategy** | `strategist_agent` | `fast` | `gemini-2.5-flash` | Strict `EditorialStrategyOutput` (`output_schema`) |
+| **3. Outline Architect** | `architect_agent` | `fast` *(escalates to `reasoning` for Deep-Dives / ≥1800 words)* | `gemini-2.5-flash` / `gemini-2.5-pro` | Strict `BlogOutlineOutput` (`output_schema`) + optional HITL approval gate |
+| **4. Long-Form Writer** | `writer_agent` | `reasoning` | `gemini-2.5-pro` | Custom tools: `get_voice_profile_guidelines`, `search_past_blog_sessions`, `analyze_blog_draft_metrics`, `save_editorial_artifact` |
+| **5. Quality Critic** | `critic_agent` | `reasoning` | `gemini-2.5-pro` | Strict `QualityCritiqueOutput` (`output_schema`) |
+| **6. Managing Editor & SEO** | `editor_agent` + `verify_seo_compliance_node` | `reasoning` | `gemini-2.5-pro` | Strict `PolishedBlogBundleOutput` (`output_schema`) + `check_seo_metadata_compliance` |
+| **Interactive Co-Editor** | `blog_chat_refinement_workflow` | `fast` | `gemini-2.5-flash` | Conditional routing: `chat_search_agent` (`google_search`) → `chat_editor_agent` (`ChatRefinementOutput`) |
 
-### Conditionally Routed Co-Editor Workflow (`build_chat_refinement_workflow`)
-- Interactive follow-up chat uses an ADK `Workflow` with conditional routing:
-  - When you toggle **Force Google Search** (or ask for fresh stats, benchmarks, trends, or citations), ADK routes through `chat_search_agent` (`tools=[google_search]`) → `chat_editor_agent`, capturing new citations into SQLite and weaving them into a new draft revision.
-  - Otherwise, it routes directly to `chat_editor_agent` for fast stylistic/structural edits.
+### 2. Custom Tool Design & Guided Error Handling (`blog_agent/tools.py`, `blog_agent/schemas.py`)
+Every custom tool provides rich Google-style docstrings (`Args` / `Returns`), strict type annotations, and structured recoverable errors (`{"status": "error", "error_code": "...", "message": "...", "recovery_hint": "..."}`) so agents self-correct deterministically:
+- `get_voice_profile_guidelines`: Loads author voice guidelines from SQLite/defaults and lists `available_profiles` on lookup misses.
+- `analyze_blog_draft_metrics`: Deterministic word count, reading time, heading hierarchy, keyword placement, readability, and cliché detection.
+- `check_seo_metadata_compliance`: Validates SERP title/description lengths, kebab-case slugs, and keyword coverage.
+- `search_past_blog_sessions`: Queries SQLite history to prevent topic cannibalization and surface internal links.
+- `save_editorial_artifact`: Validates Markdown H1/length requirements and scrubs PII before staging.
 
-## Persistent Interaction Storage (SQLite)
+### 3. Observability, Distributed Tracing & PII Redaction (`blog_agent/observability.py`)
+- **Structured JSON Logging**: All runtime, server, agent, and tool logs emit single-line JSON correlated with active OpenTelemetry `trace_id` and `span_id` (zero raw `print` statements).
+- **OpenTelemetry Distributed Tracing**: Real `TracerProvider` emitting spans across HTTP endpoints (`http.*`), pipeline runs (`blog.pipeline.run`), each ADK stage (`adk.stage.*`), custom tools (`adk.tool.*`), and Secret Manager lookups, with OTLP HTTP export support (`OTEL_EXPORTER_OTLP_ENDPOINT`) and live inspection via `GET /api/telemetry/spans`.
+- **Automatic PII & Secret Redaction**: Scrubs emails, phone numbers, SSNs, card numbers, API keys, and GitHub/OAuth tokens across logs, OpenTelemetry span attributes, and persisted trace artifacts.
 
-Every interaction is durably stored in `data/blog_agent.db`:
-- `sessions`: Briefs, grounded research briefs + search queries + web source citations (`research_json`), strategies, outlines, and quality scores.
-- `messages`: Complete user & agent conversation history per blog session.
-- `agent_runs`: Per-stage execution audit log (provider, model, tokens, latency, structured outputs, and grounding metadata).
-- `adk_events`: Persisted raw Google ADK `Runner` event stream (`node_path`, `author`, `invocation_id`, `grounding`, `usage`).
-- `drafts`: Full versioned revision history (`v1`, `v2`, `v3`, ...) including manual edits.
-- `voice_profiles` & `batch_jobs`: Custom author voices and batch content-calendar production runs.
+### 4. Secret Manager, Terraform IaC, Golden Evals & CI/CD
+- **Secret Manager Injection (`blog_agent/secrets.py`)**: Resolves `GOOGLE_API_KEY` / `OPENAI_API_KEY` via Google Cloud Secret Manager (SDK or ADC-authenticated REST API), mounted secret files (`*_FILE`), or local dev environment fallback without ever logging secret values.
+- **Terraform IaC (`infra/terraform/`) + `Dockerfile`**: Provisions Artifact Registry, least-privilege runtime Service Account, Google Cloud Secret Manager secrets with scoped IAM bindings, and Cloud Run v2 with `secret_key_ref` injection and `/api/health` probes.
+- **Golden Dataset Evaluation Suite (`evals/`)**: Runs 5 end-to-end golden scenarios verifying Pydantic schemas, 6-dimension quality scores, Google Search citations, custom tools, strategic model routing, HITL checkpoints, and PII redaction.
+- **CI/CD Pipelines (`cloudbuild.yaml` & `ci/github-actions-ci-cd.yml`)**: Native Google Cloud Build CI/CD pipeline (`cloudbuild.yaml`) plus a GitHub Actions workflow template (`ci/github-actions-ci-cd.yml`, ready to copy to `.github/workflows/ci-cd.yml`) running unit/integration tests, the strict golden dataset evaluation gate, `terraform fmt`/`validate`, container build, and Cloud Run deployment with Secret Manager bindings.
 
 ## Quick Start
 
@@ -38,57 +46,44 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Configure your Google AI Studio or Vertex AI credentials (optional — Demo Studio works offline too)
+# Optional: configure Secret Manager or local dev credentials
 cp .env.example .env
-```
 
-### Option 1: Launch the Full Interactive Editorial Studio (Recommended)
-
-```bash
+# Launch the Editorial Studio web interface
 python3 run.py
 ```
 
-Open `http://localhost:8090` in your browser. Click **Settings** (bottom-left) to enter your `GOOGLE_API_KEY` for live Gemini + `google_search` grounding (or test immediately in **ADK Demo Studio** mode).
-
-### Option 2: Run Directly with Google ADK CLI (`adk web` / `adk run`)
-
-Because `blog_agent/agent.py` exports a canonical `root_agent` (`Workflow`), you can also use standard Google ADK developer tooling directly:
+Open `http://localhost:8090` in your browser, or run directly via the Google ADK CLI:
 
 ```bash
-# Google ADK Dev Web UI
 adk web .
-
-# Interactive CLI session
+# or
 adk run blog_agent
 ```
 
-## Project Layout
-
-```
-soubhik_agent/
-├── run.py                    # Editorial Studio server entrypoint (--host, --port, --db)
-├── blog_agent/
-│   ├── __init__.py           # Exports `agent` for `adk web` / `adk run` discovery
-│   ├── agent.py              # Google ADK LlmAgents (with google_search), Workflow graphs, and `root_agent`
-│   ├── config.py             # Environment & .env loader (GOOGLE_API_KEY / GEMINI_API_KEY / Vertex AI)
-│   ├── prompts.py            # ADK state-templated instructions & editorial craft rules
-│   ├── llm.py                # ADK model builders: native Gemini, OpenAI BaseLlm, and DemoStudioAdkLlm
-│   ├── pipeline.py           # Google ADK Runner execution, SSE EventBus, grounding capture, batch & exports
-│   ├── storage.py            # SQLite store for sessions, ADK events, search sources, runs, drafts & voices
-│   └── server.py             # ThreadingHTTPServer REST API + SSE live streaming + static frontend
-├── static/
-│   ├── index.html            # 3-column Editorial Studio UI (6-stage ADK tracker + Research & Sources tab)
-│   ├── styles.css            # Warm editorial design system
-│   └── app.js                # Live SSE updates, Markdown preview/editor, citations, rubric charts & chat
-└── tests/
-    ├── test_adk_agents.py    # Google ADK Workflow, google_search tool & conditional routing tests
-    ├── test_storage.py       # SQLite persistence & ADK event store tests
-    ├── test_pipeline.py      # 6-stage ADK Runner pipeline, outline gate, search chat & export tests
-    └── test_api.py           # End-to-end HTTP API integration tests
-```
-
-## Running Tests
+## Running Tests & Golden Dataset Evaluations
 
 ```bash
+# Full unit & integration test suite
 python3 -m unittest discover -s tests -v
+
+# Golden dataset evaluation harness (CI quality gate)
+python3 evals/run_eval.py --strict --output eval_report.json
+```
+
+## Deploying to Google Cloud Run (Terraform)
+
+```bash
+cd infra/terraform
+cp terraform.tfvars.example terraform.tfvars
+# Populate project_id and container_image in terraform.tfvars
+terraform init
+terraform plan
+terraform apply
+```
+
+Add your API key version out-of-band into Google Cloud Secret Manager (never into Terraform state or Git):
+
+```bash
+printf '%s' "$GOOGLE_API_KEY" | gcloud secrets versions add soubhik-blog-agent-google-api-key --data-file=-
 ```

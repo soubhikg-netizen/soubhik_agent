@@ -1,12 +1,12 @@
-"""Google ADK model adapters: native Gemini (with google_search), OpenAI-compatible, and Demo Studio BaseLlm."""
+"""Google ADK model adapters, Strategic Tiered ModelRouter, and grounding extraction utilities."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import re
-import time
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Literal
 import urllib.error
 import urllib.request
 
@@ -17,13 +17,55 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from pydantic import PrivateAttr
 
+from blog_agent.schemas import ModelRoutingPolicy
+
 
 class LLMError(RuntimeError):
     """Raised when an LLM configuration or API request fails."""
 
 
+@dataclass(frozen=True)
+class RoutedModelBundle:
+    """Resolved pair of ADK BaseLlm instances for strategic fast vs. reasoning routing."""
+
+    provider: str
+    fast_model: BaseLlm
+    reasoning_model: BaseLlm
+    supports_google_search: bool
+    policy: ModelRoutingPolicy
+
+    def model_for_stage(
+        self,
+        agent_name: str,
+        *,
+        target_words: int = 1200,
+        blog_type: str = "",
+    ) -> tuple[BaseLlm, Literal["fast", "reasoning"]]:
+        """Select the optimal model tier for a specialized ADK agent based on task complexity."""
+        tier = self.policy.stage_tiers.get(agent_name, "fast")
+        # Dynamic complexity escalation for deep or long-form architectural outlines
+        if agent_name == "architect_agent" and (
+            target_words >= self.policy.escalate_long_form_threshold
+            or "deep-dive" in (blog_type or "").lower()
+        ):
+            tier = "reasoning"
+        selected = self.reasoning_model if tier == "reasoning" else self.fast_model
+        return selected, tier
+
+    def routing_summary(self, *, target_words: int = 1200, blog_type: str = "") -> dict[str, dict[str, str]]:
+        summary: dict[str, dict[str, str]] = {}
+        for stage_name in self.policy.stage_tiers:
+            model_obj, tier = self.model_for_stage(
+                stage_name, target_words=target_words, blog_type=blog_type
+            )
+            summary[stage_name] = {"tier": tier, "model": model_obj.model}
+        return summary
+
+
 def parse_json_response(raw_text: str) -> dict[str, Any]:
-    """Robustly extract a JSON object from an ADK LLM text response."""
+    """Robustly extract a JSON object (or ADK-stringified dict) from a model response."""
+    if isinstance(raw_text, dict):
+        return raw_text
     text = (raw_text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
@@ -39,12 +81,20 @@ def parse_json_response(raw_text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
+        candidate = text[start : end + 1]
         try:
-            parsed = json.loads(text[start : end + 1])
+            parsed = json.loads(candidate)
             if isinstance(parsed, dict):
                 return parsed
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"Model returned invalid JSON: {exc}") from exc
+        except json.JSONDecodeError:
+            import ast
+
+            try:
+                lit = ast.literal_eval(candidate)
+                if isinstance(lit, dict):
+                    return lit
+            except (ValueError, SyntaxError) as exc:
+                raise LLMError(f"Model returned invalid JSON: {exc}") from exc
 
     raise LLMError("Model response did not contain a valid JSON object.")
 
@@ -214,17 +264,16 @@ class OpenAICompatibleAdkLlm(BaseLlm):
 
 
 class DemoStudioAdkLlm(BaseLlm):
-    """Offline ADK BaseLlm that exercises the full ADK Workflow + google_search grounding contract."""
+    """Offline ADK BaseLlm exercising real ADK tool calls, Pydantic output_schema, and google_search."""
 
     def __init__(self, model: str = "gemini-2.5-flash-demo-studio") -> None:
-        # Must start with `gemini-` so ADK's GoogleSearchTool attaches types.Tool(google_search=...)
         safe_model = model if model.startswith("gemini-") else "gemini-2.5-flash-demo-studio"
         super().__init__(model=safe_model)
 
     async def generate_content_async(
         self, llm_request: LlmRequest, stream: bool = False
     ) -> AsyncGenerator[LlmResponse, None]:
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.08)
         sys_text = self._get_system_text(llm_request)
         user_text = self._get_user_text(llm_request)
         combined = f"{sys_text}\n\n{user_text}"
@@ -234,6 +283,86 @@ class DemoStudioAdkLlm(BaseLlm):
             and llm_request.config.tools
             and any(getattr(t, "google_search", None) is not None for t in llm_request.config.tools)
         )
+        declared_fn_names = {
+            decl.name
+            for tool in (llm_request.config.tools if llm_request.config and llm_request.config.tools else [])
+            for decl in (getattr(tool, "function_declarations", None) or [])
+            if getattr(decl, "name", None)
+        }
+        completed_fn_names = {
+            part.function_response.name
+            for content in (llm_request.contents or [])
+            for part in (content.parts or [])
+            if getattr(part, "function_response", None) is not None
+        }
+
+        # Exercise custom ADK function tools cleanly during Stage 4 (Writer)
+        if "Stage 4 (Senior Blog Writer)" in sys_text and declared_fn_names:
+            topic = _extract_field(combined, "Topic", "Scaling High-Quality Content Workflows")
+            voice_id = _extract_field(combined, "Voice Profile ID", "executive-thought-leader")
+            if (
+                "get_voice_profile_guidelines" in declared_fn_names
+                and "get_voice_profile_guidelines" not in completed_fn_names
+            ):
+                calls = [
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="get_voice_profile_guidelines",
+                            args={"profile_name_or_id": voice_id or "executive-thought-leader"},
+                        )
+                    )
+                ]
+                if "search_past_blog_sessions" in declared_fn_names:
+                    calls.append(
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="search_past_blog_sessions",
+                                args={"query": topic[:40], "limit": 3},
+                            )
+                        )
+                    )
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=calls),
+                    usage_metadata=types.GenerateContentResponseUsageMetadata(
+                        prompt_token_count=180, candidates_token_count=45, total_token_count=225
+                    ),
+                )
+                return
+
+            draft_md = self._stage_writer(combined)
+            if (
+                "analyze_blog_draft_metrics" in declared_fn_names
+                and "analyze_blog_draft_metrics" not in completed_fn_names
+            ):
+                strategy_raw = _extract_between(combined, "Editorial Strategy:", "Approved Outline:")
+                try:
+                    strat = parse_json_response(strategy_raw) if strategy_raw else {}
+                except LLMError:
+                    strat = {}
+                primary_kw = strat.get("primary_keyword") or topic.split()[0]
+                words_raw = _extract_field(combined, "Target Word Count", "1200")
+                target_words = int(re.sub(r"[^0-9]", "", words_raw) or "1200")
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="analyze_blog_draft_metrics",
+                                    args={
+                                        "markdown_content": draft_md,
+                                        "primary_keyword": str(primary_kw),
+                                        "target_words": target_words,
+                                    },
+                                )
+                            )
+                        ],
+                    ),
+                    usage_metadata=types.GenerateContentResponseUsageMetadata(
+                        prompt_token_count=240, candidates_token_count=90, total_token_count=330
+                    ),
+                )
+                return
 
         grounding_metadata = None
         if "Stage 1 (Web Researcher)" in sys_text:
@@ -312,7 +441,7 @@ class DemoStudioAdkLlm(BaseLlm):
                     ),
                     types.GroundingChunk(
                         web=types.GroundingChunkWeb(
-                            uri=f"https://google.github.io/adk-docs/tools/built-in-tools/#google-search",
+                            uri="https://google.github.io/adk-docs/tools/built-in-tools/#google-search",
                             title="Google Agent Development Kit (ADK) — Grounded Multi-Agent Workflows",
                         )
                     ),
@@ -339,7 +468,7 @@ class DemoStudioAdkLlm(BaseLlm):
 - Adding an explicit outline sign-off gate and a 6-dimension automated quality rubric reduces rework cycles by **40–60%** while raising factual accuracy.
 
 **Real-World Examples & Patterns**
-- Engineering and consulting teams using Google ADK's multi-agent `Workflow` pattern pair a dedicated `google_search` researcher agent with specialized drafting and critique agents so every claim stays verifiable.
+- Engineering and consulting teams using Google ADK's multi-agent `Workflow` pattern pair a dedicated `google_search` researcher agent on a fast model with specialized drafting and critique agents on a reasoning model so every claim stays verifiable.
 
 **Counterpoints & Common Pitfalls**
 - Over-automating the thesis produces generic prose; high-trust leaders keep the core point of view human-steered while automating research, structuring, and editorial QA.
@@ -428,7 +557,9 @@ class DemoStudioAdkLlm(BaseLlm):
         words_raw = _extract_field(prompt, "Target Words", "1200")
         target_words = int(re.sub(r"[^0-9]", "", words_raw) or "1200")
         feedback = _extract_field(prompt, "Author Revision Feedback on Outline", "")
-        strategy_raw = _extract_between(prompt, "Editorial Strategy:", "Return ONLY valid JSON")
+        strategy_raw = _extract_between(prompt, "Editorial Strategy:", "Return ONLY valid")
+        if not strategy_raw:
+            strategy_raw = _extract_between(prompt, "Editorial Strategy:")
         try:
             strategy = parse_json_response(strategy_raw) if strategy_raw else {}
         except LLMError:
@@ -450,18 +581,18 @@ class DemoStudioAdkLlm(BaseLlm):
                     "Anchor the stakes using grounded industry benchmarks.",
                 ],
                 "visual_or_callout": "Blockquote principle summarizing speed vs. quality gates",
-                "word_budget": int(target_words * 0.22),
+                "word_budget": max(150, int(target_words * 0.22)),
             },
             {
                 "heading": "Designing a Search-Grounded, Quality-Gated Architecture",
-                "goal": "Present a clear multi-stage operating model backed by live research and specialized roles.",
+                "goal": "Present a clear multi-stage operating model backed by live research and tiered model routing.",
                 "key_points": [
                     "Layer 1 — Live Web Research Grounding: verify facts and benchmarks before drafting begins.",
-                    "Layer 2 — Structured Strategy & Outline Sign-Off: align thesis and flow upfront.",
-                    "Layer 3 — Specialized Drafting, Rubric Critique & Persistent Memory: separate creation from QA.",
+                    "Layer 2 — Structured Strategy & Outline Sign-Off: enforce Pydantic schemas and align flow upfront.",
+                    "Layer 3 — Specialized Drafting, Rubric Critique & Telemetry: route complex craft to reasoning models.",
                 ],
                 "visual_or_callout": "Comparison table contrasting Ad-Hoc Manual vs. ADK Multi-Agent Workflow",
-                "word_budget": int(target_words * 0.32),
+                "word_budget": max(200, int(target_words * 0.32)),
             },
             {
                 "heading": "Measuring Editorial Quality Without Slowing Delivery",
@@ -472,7 +603,7 @@ class DemoStudioAdkLlm(BaseLlm):
                     "Track cycle time, rework rounds, and factual accuracy across every published piece.",
                 ],
                 "visual_or_callout": "Actionable pre-publish quality checklist",
-                "word_budget": int(target_words * 0.24),
+                "word_budget": max(150, int(target_words * 0.24)),
             },
             {
                 "heading": "Your 30-Day Rollout Plan",
@@ -483,7 +614,7 @@ class DemoStudioAdkLlm(BaseLlm):
                     "Week 4: Calibrate quality thresholds and scale into batch production.",
                 ],
                 "visual_or_callout": "4-week launch checklist",
-                "word_budget": int(target_words * 0.22),
+                "word_budget": max(150, int(target_words * 0.22)),
             },
         ]
         if feedback:
@@ -498,7 +629,7 @@ class DemoStudioAdkLlm(BaseLlm):
                         "How to measure impact in real team environments.",
                     ],
                     "visual_or_callout": "Decision callout box",
-                    "word_budget": int(target_words * 0.18),
+                    "word_budget": max(120, int(target_words * 0.18)),
                 },
             )
 
@@ -522,7 +653,9 @@ class DemoStudioAdkLlm(BaseLlm):
         notes = _extract_field(prompt, "Author Reference Notes", "")
 
         strategy_raw = _extract_between(prompt, "Editorial Strategy:", "Approved Outline:")
-        outline_raw = _extract_between(prompt, "Approved Outline:", "Output ONLY the blog post Markdown")
+        outline_raw = _extract_between(prompt, "Approved Outline:", "Tool Workflow:")
+        if not outline_raw:
+            outline_raw = _extract_between(prompt, "Approved Outline:", "Output ONLY")
         try:
             strategy = parse_json_response(strategy_raw) if strategy_raw else {}
         except LLMError:
@@ -538,9 +671,7 @@ class DemoStudioAdkLlm(BaseLlm):
         takeaways = strategy.get("key_takeaways", [])
         sections = outline.get("sections", [])
 
-        notes_callout = ""
-        if notes:
-            notes_callout = f"\n> **Context from the Field:** {notes[:320]}\n"
+        notes_callout = f"\n> **Context from the Field:** {notes[:320]}\n" if notes else ""
 
         lines = [
             f"# {title}",
@@ -595,9 +726,9 @@ class DemoStudioAdkLlm(BaseLlm):
                     "| Dimension | Ad-Hoc Manual Process | Google ADK Search-Grounded Workflow |",
                     "| :--- | :--- | :--- |",
                     "| **Fact Research** | Manual tab-hopping, easily outdated | Dedicated ADK Research Agent with live `google_search` grounding |",
-                    "| **Structure & Flow** | Rediscovered mid-draft | Dedicated Strategist + Outline Architect with optional approval gate |",
-                    "| **Quality Control** | Subjective last-minute edits | 6-dimension rubric critic + automated polish revision |",
-                    "| **Memory & Auditability** | Lost in scattered docs | Persisted sessions, search citations, chat history, and draft versions |",
+                    "| **Model Routing** | One-size-fits-all prompting | Strategic tiered routing: fast Flash for search/planning, Pro for writing & critique |",
+                    "| **Quality Control** | Subjective last-minute edits | Deterministic metrics tools + 6-dimension Pydantic-validated critic |",
+                    "| **Observability & Memory** | Lost in scattered docs | OpenTelemetry traces, PII-scrubbed JSON logs, and SQLite revision store |",
                     "",
                 ])
             elif idx == 2:
@@ -628,7 +759,7 @@ class DemoStudioAdkLlm(BaseLlm):
     def _stage_critic(self, prompt: str) -> dict[str, Any]:
         draft = _extract_between(prompt, "DRAFT MARKDOWN:\n---", "\n---")
         word_count = len(draft.split())
-        depth = 86 if word_count >= 400 else 78
+        depth = 86 if word_count >= 350 else 78
         return {
             "overall_score": 86,
             "dimensions": {
@@ -654,7 +785,7 @@ class DemoStudioAdkLlm(BaseLlm):
                 },
                 "seo_and_discoverability": {
                     "score": 82,
-                    "note": "Natural keyword placement; adding meta tags and structured TL;DR will lift search click-through.",
+                    "note": "Natural keyword placement; adding compliant meta tags and structured TL;DR will lift click-through.",
                 },
             },
             "strengths": [
@@ -665,7 +796,7 @@ class DemoStudioAdkLlm(BaseLlm):
             "revision_directives": [
                 "Add a crisp 'Executive TL;DR' blockquote right under the intro for fast-scanning readers.",
                 "Insert a dedicated 'Common Pitfalls to Avoid' section addressing over-automation and skipping critique.",
-                "Tighten the closing section and package complete SEO metadata + multi-channel social snippets.",
+                "Tighten the closing section and package compliant SEO metadata + multi-channel social snippets.",
             ],
             "cliches_detected": [],
         }
@@ -706,7 +837,7 @@ class DemoStudioAdkLlm(BaseLlm):
 
         tldr = (
             f"\n> **Executive TL;DR:** Teams scale **{primary}** without losing craft by combining live "
-            "Google Search grounding, a 6-stage ADK editorial pipeline, and rubric-driven self-critique—"
+            "Google Search grounding, strategic ADK model routing, and rubric-driven self-critique—"
             "cutting rework by 40–60% while raising factual depth.\n"
         )
         if "### What You Will Learn" in polished:
@@ -714,18 +845,18 @@ class DemoStudioAdkLlm(BaseLlm):
 
         words = len(polished.split())
         read_mins = max(2, round(words / 220))
-        meta_title = title if len(title) <= 60 else (title[:57].rstrip() + "...")
+        meta_title = title if len(title) <= 58 else (title[:55].rstrip() + "...")
         meta_desc = (
-            f"Scale {primary} with a Google ADK multi-agent workflow, live Google Search grounding, "
+            f"Scale {primary} with a Google ADK workflow, live Google Search grounding, "
             "6-dimension quality scoring, and a 30-day rollout playbook."
-        )[:158]
+        )[:156]
 
         return {
             "final_title": title,
             "polished_markdown": polished,
             "change_summary": (
                 "Added Executive TL;DR callout, inserted 'Common Pitfalls to Avoid' per critic directives, "
-                "and packaged SEO metadata & multi-channel distribution snippets."
+                "and packaged compliant SEO metadata & multi-channel distribution snippets."
             ),
             "updated_quality": {
                 "overall_score": 93,
@@ -735,7 +866,7 @@ class DemoStudioAdkLlm(BaseLlm):
                     "structure_and_scannability": {"score": 95, "note": "Clean headings, TL;DR, comparison matrix, and checklist."},
                     "clarity_and_conciseness": {"score": 92, "note": "Tight paragraphs and strong signal-to-noise ratio."},
                     "audience_and_tone_fit": {"score": 93, "note": "Credible, execution-focused tone for technical leaders."},
-                    "seo_and_discoverability": {"score": 91, "note": "Optimized meta title/description, slug, and semantic tags."},
+                    "seo_and_discoverability": {"score": 91, "note": "Compliant meta title/description, kebab-case slug, and semantic tags."},
                 },
                 "strengths": [
                     "Grounded in live web research citations from Stage 1.",
@@ -760,7 +891,7 @@ class DemoStudioAdkLlm(BaseLlm):
                     f"In my latest post, \"{title}\", I break down how a Google ADK multi-agent workflow "
                     f"grounded in Google Search scales both volume and quality:\n"
                     f"• Live web research before a single paragraph is drafted\n"
-                    f"• 6-dimension editorial quality scoring + automated polish\n"
+                    f"• Tiered model routing + 6-dimension editorial quality scoring\n"
                     f"• Common pitfalls to avoid + a 30-day launch checklist\n\n"
                     f"Where does your team lose the most time in publishing?"
                 ),
@@ -814,7 +945,7 @@ class DemoStudioAdkLlm(BaseLlm):
                 "assistant_reply": (
                     "I ran **Google Search** via the ADK Web Fact-Finding Sub-Agent and wove the latest "
                     "grounded benchmarks into a new section right before the closing playbook. "
-                    "Check the Research & Citations tab to inspect the newly captured sources."
+                    "Check the Research & Sources tab to inspect the newly captured citations."
                 ),
                 "update_draft": True,
                 "updated_title": title,
@@ -891,6 +1022,73 @@ class DemoStudioAdkLlm(BaseLlm):
         }
 
 
+def build_routed_models(
+    *,
+    provider_name: str,
+    fast_model: str = "",
+    reasoning_model: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    use_vertex_ai: bool = False,
+) -> RoutedModelBundle:
+    """Build a tiered `RoutedModelBundle` (fast vs. reasoning ADK models) for strategic routing."""
+    name = (provider_name or "demo").strip().lower()
+    if name == "gemini":
+        fast_id = fast_model or "gemini-2.5-flash"
+        reasoning_id = reasoning_model or "gemini-2.5-pro"
+        if api_key.strip():
+            fast_llm: BaseLlm = Gemini(model=fast_id, client_kwargs={"api_key": api_key.strip()})
+            reasoning_llm: BaseLlm = Gemini(
+                model=reasoning_id, client_kwargs={"api_key": api_key.strip()}
+            )
+        elif use_vertex_ai:
+            fast_llm = Gemini(model=fast_id)
+            reasoning_llm = Gemini(model=reasoning_id)
+        else:
+            raise LLMError(
+                "Gemini provider selected but no GOOGLE_API_KEY / GEMINI_API_KEY was provided. "
+                "Add your key in Settings (or configure Google Cloud Secret Manager / Demo Studio)."
+            )
+        return RoutedModelBundle(
+            provider="gemini",
+            fast_model=fast_llm,
+            reasoning_model=reasoning_llm,
+            supports_google_search=True,
+            policy=ModelRoutingPolicy(fast_model=fast_id, reasoning_model=reasoning_id),
+        )
+
+    if name == "openai":
+        if not api_key.strip():
+            raise LLMError(
+                "OpenAI-compatible provider selected but no API key was provided. "
+                "Add your key in Settings (or switch to Gemini / ADK Demo Studio)."
+            )
+        fast_id = fast_model or "gpt-4o-mini"
+        reasoning_id = reasoning_model or "gpt-4o"
+        resolved_url = base_url or "https://api.openai.com/v1"
+        return RoutedModelBundle(
+            provider="openai",
+            fast_model=OpenAICompatibleAdkLlm(
+                model=fast_id, api_key=api_key, base_url=resolved_url
+            ),
+            reasoning_model=OpenAICompatibleAdkLlm(
+                model=reasoning_id, api_key=api_key, base_url=resolved_url
+            ),
+            supports_google_search=False,
+            policy=ModelRoutingPolicy(fast_model=fast_id, reasoning_model=reasoning_id),
+        )
+
+    fast_id = "gemini-2.5-flash-demo-studio"
+    reasoning_id = "gemini-2.5-pro-demo-studio"
+    return RoutedModelBundle(
+        provider="demo",
+        fast_model=DemoStudioAdkLlm(model=fast_id),
+        reasoning_model=DemoStudioAdkLlm(model=reasoning_id),
+        supports_google_search=True,
+        policy=ModelRoutingPolicy(fast_model=fast_id, reasoning_model=reasoning_id),
+    )
+
+
 def build_adk_model(
     *,
     provider_name: str,
@@ -899,36 +1097,13 @@ def build_adk_model(
     base_url: str = "",
     use_vertex_ai: bool = False,
 ) -> tuple[BaseLlm, str, bool]:
-    """Build a Google ADK BaseLlm instance and return (adk_model, resolved_provider, supports_google_search)."""
-    name = (provider_name or "demo").strip().lower()
-    if name == "gemini":
-        model_id = model or "gemini-2.5-flash"
-        if api_key.strip():
-            return (
-                Gemini(model=model_id, client_kwargs={"api_key": api_key.strip()}),
-                "gemini",
-                True,
-            )
-        if use_vertex_ai:
-            return Gemini(model=model_id), "gemini", True
-        raise LLMError(
-            "Gemini provider selected but no GOOGLE_API_KEY / GEMINI_API_KEY was provided. "
-            "Add your key in Settings (or switch to ADK Demo Studio to test offline)."
-        )
-    if name == "openai":
-        if not api_key.strip():
-            raise LLMError(
-                "OpenAI-compatible provider selected but no API key was provided. "
-                "Add your key in Settings (or switch to Gemini / ADK Demo Studio)."
-            )
-        return (
-            OpenAICompatibleAdkLlm(
-                model=model or "gpt-4o-mini",
-                api_key=api_key,
-                base_url=base_url or "https://api.openai.com/v1",
-            ),
-            "openai",
-            False,
-        )
-    demo_model = DemoStudioAdkLlm(model=model or "gemini-2.5-flash-demo-studio")
-    return demo_model, "demo", True
+    """Backwards-compatible single-model helper returning the fast-tier ADK model."""
+    bundle = build_routed_models(
+        provider_name=provider_name,
+        fast_model=model,
+        reasoning_model=model,
+        api_key=api_key,
+        base_url=base_url,
+        use_vertex_ai=use_vertex_ai,
+    )
+    return bundle.fast_model, bundle.provider, bundle.supports_google_search

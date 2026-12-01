@@ -21,6 +21,14 @@ data/
 *.db-wal
 *.db-shm
 
+# Terraform & Evaluation artifacts
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+eval_report.json
+
 # Editors & OS
 .DS_Store
 .vscode/

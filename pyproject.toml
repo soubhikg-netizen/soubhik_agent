@@ -4,12 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "soubhik-blog-agent"
-version = "2.0.0"
-description = "Automated Blog Writer Agent built on Google ADK with Google Search grounding, 6-stage editorial workflow, interactive studio UI, and persistent SQLite interaction storage."
+version = "3.0.0"
+description = "Production-ready Automated Blog Writer Agent on Google ADK with Google Search, custom tools, Pydantic schemas, strategic model routing, OpenTelemetry, Secret Manager, Terraform IaC, and golden dataset evals."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "google-adk>=2.0.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+gcp = [
+    "google-cloud-secret-manager>=2.20.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
 ]
 
 [project.scripts]
