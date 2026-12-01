@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "soubhik-blog-agent"
+version = "1.0.0"
+description = "Automated Blog Writer Agent with multi-stage editorial pipeline, quality scoring, interactive frontend studio, and persistent SQLite interaction storage."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+blog-agent = "run:main"

@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Environment & Secrets (never commit API keys or tokens!)
+.env
+.env.local
+*.pem
+*.key
+
+# Local database & persisted agent interactions
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Editors & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BlogCraft Studio — Automated Blog Writer Agent</title>
+  <meta name="description" content="Automated Blog Writer Agent with a 5-stage editorial pipeline, 6-dimension quality scoring, interactive co-editing, batch scaling, and persistent interaction storage." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;0,6..72,700;1,6..72,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="studio-shell" id="studio-shell">
+    <!-- Left Sidebar: Library & Controls -->
+    <aside class="sidebar" id="sidebar" aria-label="Blog Sessions Library">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">B</div>
+          <div class="brand-text">
+            <span class="brand-name">BlogCraft</span>
+            <span class="brand-sub">Automated Writer Agent</span>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-block" id="btn-new-blog" type="button">
+          <span aria-hidden="true">+</span> New Blog Post
+        </button>
+        <div class="sidebar-quick-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-open-batch" type="button">Batch Queue</button>
+          <button class="btn btn-ghost btn-sm" id="btn-open-voices" type="button">Voice Profiles</button>
+        </div>
+      </div>
+
+      <div class="sidebar-search">
+        <input
+          type="search"
+          id="session-search"
+          class="input input-sm"
+          placeholder="Search saved blogs & topics..."
+          aria-label="Search saved blog sessions"
+        />
+      </div>
+
+      <div class="session-list" id="session-list" role="list">
+        <!-- Populated dynamically -->
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="studio-stats" id="studio-stats">
+          <span id="stat-posts">0 posts</span>
+          <span class="dot">·</span>
+          <span id="stat-interactions">0 interactions</span>
+        </div>
+        <button class="provider-pill" id="btn-open-settings" type="button" title="Configure Gemini or OpenAI API key">
+          <span class="status-dot" id="provider-dot"></span>
+          <span class="provider-pill-label" id="provider-label">Demo Studio</span>
+          <span class="provider-pill-action">Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Workspace: Brief Composer / Editorial Canvas -->
+    <main class="workspace" id="workspace">
+      <header class="workspace-header" id="workspace-header">
+        <div class="workspace-title-group">
+          <button class="btn btn-ghost btn-icon mobile-only" id="btn-toggle-sidebar" type="button" aria-label="Toggle library">☰</button>
+          <div class="title-stack">
+            <h1 class="workspace-title" id="workspace-title">New Blog Brief</h1>
+            <div class="workspace-meta" id="workspace-meta">Configure your brief and launch the 5-stage editorial agent</div>
+          </div>
+        </div>
+
+        <div class="workspace-actions" id="workspace-actions" hidden>
+          <div class="score-badge" id="header-score-badge" hidden title="Editorial Quality Score">
+            <span class="score-label">Quality</span>
+            <strong id="header-score-value">—</strong>
+          </div>
+
+          <select id="version-select" class="select select-sm" aria-label="Select draft version" hidden></select>
+
+          <button class="btn btn-secondary btn-sm" id="btn-rescore" type="button" hidden>Re-Score</button>
+
+          <div class="dropdown" id="export-dropdown" hidden>
+            <button class="btn btn-secondary btn-sm" id="btn-export-menu" type="button" aria-expanded="false">
+              Export ▾
+            </button>
+            <div class="dropdown-menu" id="export-menu" hidden>
+              <button type="button" class="dropdown-item" data-export="copy">Copy Markdown</button>
+              <button type="button" class="dropdown-item" data-export="md">Download Markdown (.md)</button>
+              <button type="button" class="dropdown-item" data-export="html">Download HTML (.html)</button>
+              <button type="button" class="dropdown-item" data-export="json">Export Full Interaction Log (.json)</button>
+            </div>
+          </div>
+
+          <button class="btn btn-ghost btn-sm mobile-only" id="btn-toggle-chat" type="button">Chat</button>
+        </div>
+      </header>
+
+      <!-- 5-Stage Pipeline Tracker -->
+      <section class="pipeline-bar" id="pipeline-bar" aria-label="Agent Pipeline Progress" hidden>
+        <ol class="pipeline-steps" id="pipeline-steps">
+          <li class="pipeline-step" data-stage="strategist">
+            <span class="step-index">1</span>
+            <span class="step-name">Strategist</span>
+          </li>
+          <li class="pipeline-step" data-stage="architect">
+            <span class="step-index">2</span>
+            <span class="step-name">Outline</span>
+          </li>
+          <li class="pipeline-step" data-stage="writer">
+            <span class="step-index">3</span>
+            <span class="step-name">Writer</span>
+          </li>
+          <li class="pipeline-step" data-stage="critic">
+            <span class="step-index">4</span>
+            <span class="step-name">Quality Critic</span>
+          </li>
+          <li class="pipeline-step" data-stage="editor">
+            <span class="step-index">5</span>
+            <span class="step-name">Polish &amp; SEO</span>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Workspace Body -->
+      <div class="workspace-body" id="workspace-body">
+        <!-- View 1: New Blog Brief Composer -->
+        <section class="brief-composer" id="brief-view">
+          <div class="composer-card">
+            <div class="composer-intro">
+              <h2>Scale your blog production without sacrificing craft</h2>
+              <p>
+                Describe your topic once. BlogCraft runs a 5-stage autonomous editorial workflow—strategy,
+                outline architecture, drafting, 6-dimension quality critique, and SEO/social packaging—while
+                storing every prompt, revision, and agent interaction in SQLite.
+              </p>
+              <div class="sample-chips" aria-label="Example topics">
+                <span class="chips-label">Try an example:</span>
+                <button type="button" class="chip" data-sample="agentic">Building Production AI Agents That Actually Ship</button>
+                <button type="button" class="chip" data-sample="cloud">Cloud FinOps Playbook: Cutting Waste Without Slowing Velocity</button>
+                <button type="button" class="chip" data-sample="gtm">How Technical Consulting Teams Scale Executive Trust</button>
+              </div>
+            </div>
+
+            <form id="brief-form" class="brief-form">
+              <div class="field">
+                <label for="brief-topic">Blog Topic or Core Idea <span class="req">*</span></label>
+                <input
+                  type="text"
+                  id="brief-topic"
+                  class="input input-lg"
+                  placeholder="e.g., Why Most Enterprise AI Pilots Stall — And the 4-Step Architecture That Scales"
+                  required
+                />
+              </div>
+
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="brief-audience">Target Audience</label>
+                  <input
+                    type="text"
+                    id="brief-audience"
+                    class="input"
+                    value="Engineering leaders, architects, and cloud decision-makers"
+                  />
+                </div>
+                <div class="field">
+                  <label for="brief-type">Blog Format</label>
+                  <select id="brief-type" class="select">
+                    <option value="Thought Leadership">Thought Leadership</option>
+                    <option value="Technical Deep-Dive">Technical Deep-Dive</option>
+                    <option value="Pragmatic How-To Playbook">Pragmatic How-To Playbook</option>
+                    <option value="Executive Point of View">Executive Point of View</option>
+                    <option value="Case Study & Lessons Learned">Case Study &amp; Lessons Learned</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-grid-3">
+                <div class="field">
+                  <label for="brief-voice">Author Voice Profile</label>
+                  <select id="brief-voice" class="select"></select>
+                </div>
+                <div class="field">
+                  <label for="brief-words">Target Word Count</label>
+                  <input type="number" id="brief-words" class="input" min="400" max="4000" step="100" value="1200" />
+                </div>
+                <div class="field">
+                  <label for="brief-keywords">SEO Keywords (optional)</label>
+                  <input type="text" id="brief-keywords" class="input" placeholder="comma-separated keywords" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="brief-notes">Source Notes, Raw Ideas, or Key Angles (optional)</label>
+                <textarea
+                  id="brief-notes"
+                  class="textarea"
+                  rows="4"
+                  placeholder="Paste rough bullet points, customer observations, metrics, or talking points you want woven into the blog..."
+                ></textarea>
+              </div>
+
+              <div class="composer-footer">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="brief-pause-outline" />
+                  <span>Pause after Stage 2 (Outline) so I can review &amp; steer before drafting</span>
+                </label>
+
+                <button type="submit" class="btn btn-primary btn-lg" id="btn-generate-blog">
+                  Generate Blog Post
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- View 2: Active Session Editorial Canvas -->
+        <section class="session-canvas" id="session-view" hidden>
+          <!-- Error Banner -->
+          <div class="alert alert-error" id="session-error-banner" hidden>
+            <div class="alert-body">
+              <strong>Agent Error:</strong> <span id="session-error-text"></span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-retry-pipeline">Retry Pipeline</button>
+          </div>
+
+          <!-- Outline Approval Gate (when status === awaiting_outline) -->
+          <div class="outline-gate" id="outline-gate" hidden>
+            <div class="outline-gate-header">
+              <div>
+                <span class="eyebrow">Human-in-the-Loop Checkpoint</span>
+                <h2>Review &amp; Approve Your Blog Outline</h2>
+                <p>Select your preferred headline, review the planned sections, or steer the outline before drafting begins.</p>
+              </div>
+            </div>
+
+            <div class="outline-titles" id="outline-title-options"></div>
+            <div class="outline-hook" id="outline-hook-box"></div>
+            <div class="outline-sections" id="outline-sections-list"></div>
+
+            <div class="outline-gate-actions">
+              <input
+                type="text"
+                id="outline-feedback-input"
+                class="input"
+                placeholder="Optional: Add steering feedback (e.g., 'Add a section on governance risks and shorten section 1')"
+              />
+              <button type="button" class="btn btn-primary" id="btn-approve-outline">
+                Approve &amp; Write Full Draft
+              </button>
+            </div>
+          </div>
+
+          <!-- Editorial Tabs -->
+          <div class="canvas-tabs" id="canvas-tabs" role="tablist">
+            <button type="button" class="tab-btn active" role="tab" data-tab="preview" aria-selected="true">Article Preview</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="editor" aria-selected="false">Markdown Editor</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="quality" aria-selected="false">Quality &amp; SEO Kit</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="trace" aria-selected="false">Agent Trace Log</button>
+          </div>
+
+          <!-- Tab Panels -->
+          <div class="tab-panel active" id="panel-preview">
+            <div class="draft-status-strip" id="draft-status-strip" hidden></div>
+            <article class="article-paper" id="article-preview">
+              <div class="empty-state">
+                <p>The editorial agent is preparing your article...</p>
+              </div>
+            </article>
+          </div>
+
+          <div class="tab-panel" id="panel-editor" hidden>
+            <div class="editor-toolbar">
+              <div class="editor-toolbar-left">
+                <input type="text" id="editor-title-input" class="input input-sm editor-title-input" placeholder="Blog post title" />
+                <span class="muted-text" id="editor-word-count">0 words</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-manual-draft">Save as New Version</button>
+            </div>
+            <textarea id="markdown-editor" class="markdown-textarea" spellcheck="true" placeholder="Markdown source will appear here..."></textarea>
+          </div>
+
+          <div class="tab-panel" id="panel-quality" hidden>
+            <div class="quality-grid" id="quality-panel-content">
+              <div class="empty-state"><p>Quality rubric and SEO/social kit will appear once the pipeline completes.</p></div>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="panel-trace" hidden>
+            <div class="trace-container" id="trace-panel-content">
+              <div class="empty-state"><p>Every agent stage execution, token count, latency, and structured artifact is stored here.</p></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Right Panel: Interactive Co-Editor Chat & Interaction Store -->
+    <aside class="chat-panel" id="chat-panel" aria-label="Interactive Agent Chat">
+      <div class="chat-header">
+        <div>
+          <h2 class="chat-title">Agent Interaction Log</h2>
+          <span class="chat-subtitle" id="chat-subtitle">Stored in SQLite · Co-edit any draft</span>
+        </div>
+        <button class="btn btn-ghost btn-icon mobile-only" id="btn-close-chat" type="button" aria-label="Close chat">✕</button>
+      </div>
+
+      <div class="chat-messages" id="chat-messages">
+        <div class="chat-empty">
+          <p>Start a new blog post or pick a saved session from the library to view its complete interaction history and co-edit interactively.</p>
+        </div>
+      </div>
+
+      <div class="chat-quick-prompts" id="chat-quick-prompts" hidden>
+        <button type="button" class="quick-chip" data-prompt="Sharpen the opening hook to make it punchier and more compelling">Sharpen hook</button>
+        <button type="button" class="quick-chip" data-prompt="Add a concrete real-world example with measurable metrics">Add metrics example</button>
+        <button type="button" class="quick-chip" data-prompt="Make the article 15% more concise while keeping every core takeaway">Make concise</button>
+        <button type="button" class="quick-chip" data-prompt="Strengthen the closing call-to-action for senior decision-makers">Sharpen CTA</button>
+      </div>
+
+      <form class="chat-composer" id="chat-form">
+        <textarea
+          id="chat-input"
+          class="chat-textarea"
+          rows="2"
+          placeholder="Ask the agent to refine, expand, shorten, or adjust tone..."
+          disabled
+        ></textarea>
+        <button type="submit" class="btn btn-primary btn-sm" id="btn-send-chat" disabled>Send</button>
+      </form>
+    </aside>
+  </div>
+
+  <!-- Modal: Model & Provider Settings -->
+  <div class="modal-backdrop" id="modal-settings" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+      <div class="modal-header">
+        <h2 id="modal-settings-title">Model &amp; Provider Settings</h2>
+        <button type="button" class="btn btn-ghost btn-icon" data-close-modal="modal-settings">✕</button>
+      </div>
+      <form id="settings-form" class="modal-body">
+        <p class="modal-desc">
+          Connect Google Gemini or an OpenAI-compatible model for live AI writing, or use <strong>Demo Studio</strong>
+          for instant offline workflow testing. Keys entered here stay strictly in your browser's local storage and are never committed to Git.
+        </p>
+
+        <div class="field">
+          <label for="setting-provider">LLM Provider</label>
+          <select id="setting-provider" class="select">
+            <option value="gemini">Google Gemini API</option>
+            <option value="openai">OpenAI-Compatible API</option>
+            <option value="demo">Demo Studio (Offline, No API Key Required)</option>
+          </select>
+        </div>
+
+        <div id="gemini-fields">
+          <div class="field">
+            <label for="setting-gemini-model">Gemini Model</label>
+            <select id="setting-gemini-model" class="select">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (Fast, balanced)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (Highest editorial depth)</option>
+              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setting-gemini-key">Gemini API Key</label>
+            <input type="password" id="setting-gemini-key" class="input" placeholder="AIza... (or set GEMINI_API_KEY in .env)" autocomplete="off" />
+            <small class="field-hint" id="server-gemini-hint"></small>
+          </div>
+        </div>
+
+        <div id="openai-fields" hidden>
+          <div class="field">
+            <label for="setting-openai-url">API Base URL</label>
+            <input type="url" id="setting-openai-url" class="input" value="https://api.openai.com/v1" />
+          </div>
+          <div class="field">
+            <label for="setting-openai-model">Model Name</label>
+            <input type="text" id="setting-openai-model" class="input" value="gpt-4o-mini" />
+          </div>
+          <div class="field">
+            <label for="setting-openai-key">API Key</label>
+            <input type="password" id="setting-openai-key" class="input" placeholder="sk-... (or set OPENAI_API_KEY in .env)" autocomplete="off" />
+            <small class="field-hint" id="server-openai-hint"></small>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-settings">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Batch Production Queue -->
+  <div class="modal-backdrop" id="modal-batch" hidden>
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-batch-title">
+      <div class="modal-header">
+        <h2 id="modal-batch-title">Batch Blog Production Queue</h2>
+        <button type="button" class="btn btn-ghost btn-icon" data-close-modal="modal-batch">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Scale content output by queuing multiple blog topics at once. Each topic runs through the complete 5-stage
+          editorial pipeline and is saved as an independent session in your library.
+        </p>
+
+        <form id="batch-form" class="brief-form">
+          <div class="field">
+            <label for="batch-name">Batch Name</label>
+            <input type="text" id="batch-name" class="input" placeholder="e.g., Q4 Cloud & AI Thought Leadership Series" />
+          </div>
+          <div class="field">
+            <label for="batch-topics">Blog Topics (one topic per line) <span class="req">*</span></label>
+            <textarea
+              id="batch-topics"
+              class="textarea"
+              rows="5"
+              placeholder="How to Design Quality Gates for AI-Generated Content&#10;Zero-Trust Architecture Lessons from Large Cloud Migrations&#10;Measuring Engineering Productivity Without Gaming Metrics"
+              required
+            ></textarea>
+          </div>
+          <div class="field-grid-3">
+            <div class="field">
+              <label for="batch-audience">Shared Audience</label>
+              <input type="text" id="batch-audience" class="input" value="Engineering & technology leaders" />
+            </div>
+            <div class="field">
+              <label for="batch-voice">Voice Profile</label>
+              <select id="batch-voice" class="select"></select>
+            </div>
+            <div class="field">
+              <label for="batch-words">Words / Post</label>
+              <input type="number" id="batch-words" class="input" min="400" max="3000" step="100" value="1000" />
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-batch">Close</button>
+            <button type="submit" class="btn btn-primary" id="btn-launch-batch">Launch Batch Run</button>
+          </div>
+        </form>
+
+        <div class="batch-history">
+          <h3>Recent Batch Runs</h3>
+          <div id="batch-list" class="batch-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Voice Profiles -->
+  <div class="modal-backdrop" id="modal-voices" hidden>
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-voices-title">
+      <div class="modal-header">
+        <h2 id="modal-voices-title">Editorial Voice Profiles</h2>
+        <button type="button" class="btn btn-ghost btn-icon" data-close-modal="modal-voices">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Codify your writing standards once so every automated blog post matches your distinctive voice and editorial bar.
+        </p>
+
+        <div id="voice-list" class="voice-list"></div>
+
+        <form id="voice-form" class="voice-create-form">
+          <h3>Create Custom Voice Profile</h3>
+          <div class="field-grid-2">
+            <div class="field">
+              <label for="voice-name">Profile Name</label>
+              <input type="text" id="voice-name" class="input" placeholder="e.g., Soubhik's Executive Brief" required />
+            </div>
+            <div class="field">
+              <label for="voice-desc">Short Description</label>
+              <input type="text" id="voice-desc" class="input" placeholder="Crisp, data-backed POV for enterprise leaders" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="voice-guidelines">Style &amp; Craft Guidelines</label>
+            <textarea
+              id="voice-guidelines"
+              class="textarea"
+              rows="3"
+              placeholder="Describe preferred structure, sentence rhythm, words to avoid, and examples style..."
+              required
+            ></textarea>
+          </div>
+          <div class="modal-footer">
+            <button type="submit" class="btn btn-primary btn-sm">Add Voice Profile</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# Zero mandatory third-party dependencies!
+# The Automated Blog Writer Agent runs out-of-the-box on Python 3.10+ standard library
+# (ThreadingHTTPServer, sqlite3, urllib.request) so you can start immediately with:
+#   python3 run.py
